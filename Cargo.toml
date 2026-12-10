@@ -17,6 +17,8 @@ publish = false
 symbios-canvas-protocol = { path = "crates/protocol" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
+# Bytes inside a message, such as an image's file (crates/protocol, `Bytes`).
+base64 = "0.23"
 # The versions symbios-overlands builds with, so the family's plugins can join later (milestone M4).
 bevy = { version = "0.20.1", default-features = false, features = [
     # The app frame.

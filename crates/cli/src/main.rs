@@ -8,7 +8,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use serde_json::json;
-use symbios_canvas_protocol::{Answer, Failure, PROTOCOL_VERSION};
+use symbios_canvas_protocol::{Answer, Code, Failure, PROTOCOL_VERSION};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,11 +36,11 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Answer {
     match args.first().map(String::as_str) {
         None | Some("help" | "--help" | "-h") => help(),
-        Some(other) => Answer::Failed(Failure {
-            code: "unknown_command".into(),
-            message: format!("this canvas has no command `{other}`"),
-            hint: "run `canvas help` for the commands it has".into(),
-        }),
+        Some(other) => Answer::Failed(Failure::new(
+            Code::UnknownCommand,
+            format!("this canvas has no command `{other}`"),
+            "run `canvas help` for the commands it has",
+        )),
     }
 }
 
@@ -92,7 +92,7 @@ mod tests {
         let Answer::Failed(failure) = run(&args(&["draw", "now"])) else {
             panic!("an unknown command was answered as done");
         };
-        assert_eq!(failure.code, "unknown_command");
+        assert_eq!(failure.code, Code::UnknownCommand);
         assert!(failure.message.contains("`draw`"), "{}", failure.message);
         assert!(failure.hint.contains("canvas help"), "{}", failure.hint);
     }
