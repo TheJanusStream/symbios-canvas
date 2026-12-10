@@ -1,0 +1,50 @@
+# symbios-canvas: a canvas that stays open on a person's desktop, and the command line with which AI agents fill it.
+# The shape and the reasons: docs/plan.md.
+[workspace]
+members = ["crates/protocol", "crates/app", "crates/cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Janus"]
+license = "MIT"
+repository = "https://github.com/TheJanusStream/symbios-canvas"
+# Not on crates.io for now (owner, 2026-12-10; docs/plan.md, "Owner decisions on the architecture").
+publish = false
+
+[workspace.dependencies]
+symbios-canvas-protocol = { path = "crates/protocol" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+# The versions symbios-overlands builds with, so the family's plugins can join later (milestone M4).
+bevy = { version = "0.20.1", default-features = false, features = [
+    # The app frame.
+    "async_executor",
+    "bevy_asset",
+    "bevy_log",
+    "std",
+    "multi_threaded",
+    # A window on Linux, Wayland and X11, with keyboard and mouse.
+    "bevy_winit",
+    "bevy_window",
+    "x11",
+    "wayland",
+    "keyboard",
+    "mouse",
+    # Rendering: what a camera and bevy_egui's renderer sit on.
+    "bevy_render",
+    "bevy_extract",
+    "bevy_core_pipeline",
+    "bevy_camera",
+    "bevy_image",
+    "bevy_shader",
+    "bevy_color",
+    "bevy_mesh",
+] }
+# No default features: its `bevy_ui` default would pull Bevy UI in, as symbios-overlands found (#1576 there).
+bevy_egui = { version = "0.43.1", default-features = false, features = ["default_fonts", "render"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

@@ -1,0 +1,16 @@
+[package]
+name = "symbios-canvas-protocol"
+description = "The messages between the symbios-canvas app and its command line: answers now; requests and events with protocol v1."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

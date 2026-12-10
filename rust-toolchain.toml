@@ -1,0 +1,6 @@
+[toolchain]
+# A version, not a channel: the family's pin (every Symbios crate and app), so CI compiles with the rustc the local
+# gate runs and a new Rust release cannot turn `clippy -D warnings` red with no change here. CI reads this file;
+# bump it deliberately, with the family, and fix the new lints in one sweep.
+channel = "1.98.1"
+components = ["rustfmt", "clippy", "rust-analyzer"]
