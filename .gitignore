@@ -1,0 +1,19 @@
+/target
+# Workspace members keep their build output here too; ignore at any depth.
+target/
+**/*.rs.bk
+/.claude
+/.chainlink
+# Hook-created .chainlink caches inside workspace member crates.
+**/.chainlink/
+Cargo.lock
+CHANGELOG.md
+symbios-canvas-primer.sh
+symbios_canvas_primer_*
+.mcp.json
+/exports
+# Agent rules stay local, as in symbios-overlands.
+CLAUDE.md
+# Snapshot goldens stay on this machine by decision (owner, 2026-12-10): bless
+# before a change, check after, never commit. See docs/plan.md.
+**/tests/golden/
