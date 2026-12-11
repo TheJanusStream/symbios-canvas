@@ -109,7 +109,9 @@ commands as `unknown_command`. This page grows with every milestone and says wha
 4. Look at what you made before the person does: `canvas snapshot plan --out plan.png`, then read the picture. A
    table cut off or an image shrunk to a stamp is found here. The picture is the window's size and shows the board
    from the top, as the person first sees it; `--item <item>` draws one item alone, and `--size 1280x800` another
-   size. It prints the file's `path` and the `revision` it shows, never the picture's bytes.
+   size. It prints the file's `path` and the `revision` it shows, never the picture's bytes. `--snapshot plan.png` on
+   `board apply`, `board patch` or `show` takes the picture in the same command as the change: the answer adds
+   `snapshot`, which holds what `canvas snapshot` prints. Check its `ok`: a picture can fail where the change did not.
 5. Tell the person, where you talk with them, what is on the board and what to look at. `canvas board show plan`
    brings its tab to the front inside the canvas, and `--show` on `board apply` or `board patch` does so in the same
    call as the change.

@@ -10,15 +10,15 @@ use serde_json::{Map, Value, json};
 use symbios_canvas_protocol::{Code, Failure, Id, ImageFormat, Kind};
 
 use super::Written;
-use crate::commands::SESSION;
+use crate::commands::{SESSION, SNAPSHOT};
 use crate::words::{Takes, Words, id};
 
 /// What `canvas show` takes.
 pub const TAKES: Takes = Takes {
     name: "show",
-    usage: "canvas show <file>... [--board <board>] [--title <title>] [--session <session>]",
+    usage: "canvas show <file>... [--board <board>] [--title <title>] [--snapshot <path>] [--session <session>]",
     arguments: &["<file>..."],
-    values: &["board", "title", SESSION],
+    values: &["board", "title", SNAPSHOT, SESSION],
     flags: &[],
 };
 
@@ -36,9 +36,11 @@ pub const DOES: &str = "put files on a board in one short command, one item each
                         named ./-name. The board, `show` unless --board names another, becomes those files and \
                         nothing else, as `board apply` makes a board what a document says, with --title as its \
                         title, and its tab comes to the front inside the canvas. The answer adds `files`: each \
-                        file, with its item's id and kind. A file is sent only when the canvas's store lacks it, so \
-                        the same files again send none and make no revision; a file with a problem changes nothing: \
-                        the failure, `bad_document`, lists each problem at its file's item";
+                        file, with its item's id and kind; with --snapshot <path>, the board is drawn to that file \
+                        once it is applied and the answer adds `snapshot` too, as for `board apply`. A file is sent \
+                        only when the canvas's store lacks it, so the same files again send none and make no \
+                        revision; a file with a problem changes nothing: the failure, `bad_document`, lists each \
+                        problem at its file's item";
 
 /// An example of `canvas show`, as a shell takes it.
 pub const EXAMPLE: &str = "canvas show notes.md plot.png";

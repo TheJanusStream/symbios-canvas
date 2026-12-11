@@ -333,8 +333,12 @@ which a content may give `file`, a path read as `canvas item put --file` reads i
 as [content_has](#content_has) says, and then the board in one call: the same document again sends no file and
 makes no revision. It checks the document as the canvas does, with the crate's `document_problems`, and answers
 `bad_document` before anything goes out, so that the canvas has left to find only what it alone can see: whether
-an image decodes, and what a hash names in its store. `--show` asks for `show`. `canvas help board apply` tells the
-rest. `canvas show <file>...` writes such a document from files, one item each, and applies it so, with `show`.
+an image decodes, and what a hash names in its store. `--show` asks for `show`. `--snapshot <path>` sends a
+[snapshot](#snapshot) of the board once the board is applied, and adds to the result `snapshot`: what
+`canvas snapshot` prints for it, `{"ok": true, "result": {"path": ...}}`, or `{"ok": false, "error": {...}}` when
+there is no picture, which leaves the board applied. A refused document takes no picture. `canvas help board apply`
+tells the rest. `canvas show <file>...` writes such a document from files, one item each, and applies it so, with
+`show`; it takes `--snapshot` too.
 
 ### board_patch
 
@@ -378,9 +382,10 @@ put with a problem is not told again as a problem of a later change that names i
 `board`, `{"changes": [...]}`. A put's content may give `file` in place of its own field, as in `canvas board apply`,
 and only the files the store lacks are sent, before the patch; a patch that names no file is one call. It checks each
 change as far as that can be told without the board, and answers `bad_document` before anything goes out; what needs
-the board, whether an item is there and whether an image decodes, the canvas checks. `--show` asks for `show`.
-`canvas item put`, `canvas item remove` and `canvas layout set` stay: each is a patch of one change, with an answer
-of its own.
+the board, whether an item is there and whether an image decodes, the canvas checks. `--show` asks for `show`, and
+`--snapshot <path>` draws the board to that file once it is patched and adds `snapshot` to the result, as for
+`canvas board apply`. `canvas item put`, `canvas item remove` and `canvas layout set` stay: each is a patch of one
+change, with an answer of its own.
 
 ### board_list
 

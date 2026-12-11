@@ -131,6 +131,10 @@ struct Command {
 /// The option every board command takes: the agent session it acts for.
 pub(crate) const SESSION: &str = "session";
 
+/// The option of a command that changes a board which asks for a picture of the board once it is changed, written
+/// to the file it names, in the same command ([`Look`]).
+pub(crate) const SNAPSHOT: &str = "snapshot";
+
 /// The commands this build has, in the order `canvas help` lists them.
 static COMMANDS: [Command; 20] = [
     Command {
@@ -217,9 +221,10 @@ static COMMANDS: [Command; 20] = [
     Command {
         takes: Takes {
             name: "board apply",
-            usage: "canvas board apply <board> (--file <path> | --stdin) [--show] [--session <session>]",
+            usage: "canvas board apply <board> (--file <path> | --stdin) [--show] [--snapshot <path>] \
+                    [--session <session>]",
             arguments: &["<board>"],
-            values: &["file", SESSION],
+            values: &["file", SNAPSHOT, SESSION],
             flags: &["stdin", "show"],
         },
         does: "make one of the session's boards what a document says, in one call: the JSON {\"title\": ..., \
@@ -233,16 +238,19 @@ static COMMANDS: [Command; 20] = [
                when the canvas's store lacks it, so the same document again sends no file and makes no revision. A \
                document with problems changes nothing: the failure, `bad_document`, lists each with its place. With \
                --show, the board's tab comes to the front inside the canvas in the same call, as `board show` brings \
-               it",
-        example: "canvas board apply review --file review.json --show",
+               it. With --snapshot <path>, the board is drawn once it is applied, as `canvas snapshot` draws it, and \
+               the answer adds `snapshot`: what `canvas snapshot` prints, which says why when there is no picture; \
+               the board stays applied either way",
+        example: "canvas board apply review --file review.json --show --snapshot review.png",
         runs: Runs::Apply,
     },
     Command {
         takes: Takes {
             name: "board patch",
-            usage: "canvas board patch <board> (--file <path> | --stdin) [--show] [--session <session>]",
+            usage: "canvas board patch <board> (--file <path> | --stdin) [--show] [--snapshot <path>] \
+                    [--session <session>]",
             arguments: &["<board>"],
-            values: &["file", SESSION],
+            values: &["file", SNAPSHOT, SESSION],
             flags: &["stdin", "show"],
         },
         does: "change one of the session's boards by a list of small changes, in one call: the JSON [<change>, \
@@ -255,7 +263,8 @@ static COMMANDS: [Command; 20] = [
                those before it left it. A file is sent only when the canvas's store lacks it. A patch that \
                changes nothing makes no revision; one with problems changes nothing: the failure, \
                `bad_document`, lists each at its change. With --show, the board's tab comes to the front inside \
-               the canvas in the same call, as `board show` brings it",
+               the canvas in the same call, as `board show` brings it, and with --snapshot <path> the board is \
+               drawn to that file once it is patched and the answer adds `snapshot`, as for `board apply`",
         example: "canvas board patch review --file patch.json",
         runs: Runs::Patch,
     },
@@ -471,8 +480,8 @@ pub fn run(args: &[String], env: &Env) -> Output {
         Runs::Restart => launch::restart(env).into(),
         Runs::Kit(kit) => from_kit(kit, &words, env).into(),
         Runs::Board(on) => board(on, &command.takes, &words, env).into(),
-        Runs::Apply => apply(&command.takes, &words, env).into(),
-        Runs::Patch => patch(&command.takes, &words, env).into(),
+        Runs::Apply => looked(apply(&command.takes, &words, env)),
+        Runs::Patch => looked(patch(&command.takes, &words, env)),
         Runs::Item(on) => item(on, &command.takes, &words, env).into(),
         Runs::Layout => layout(&command.takes, &words, env).into(),
         Runs::Content(on) => in_store(on, &command.takes, &words, env).into(),
@@ -608,25 +617,100 @@ fn board(on: OnBoard, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, 
 
 /// `canvas board apply`: the document read and checked, with the files its items name ([`document::read`]), and
 /// applied ([`apply_read`]), for the session that `--session` or `CANVAS_SESSION` names, with the canvas's answer as
-/// it came.
-fn apply(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
+/// it came, and the picture `--snapshot` asks for ([`Look`]).
+fn apply(takes: &Takes, words: &Words, env: &Env) -> Result<(Reply, Option<Look>), Failure> {
     let board = id("board", words.argument(0))?;
     let path = document_path(takes, words)?;
     let session = apply_session(&board, words, env)?;
     let socket = socket_path(|name| env.var(name))?;
+    let look = Look::asked(words, &socket, &session, &board)?;
     let document = document::read(path, env)?;
-    apply_read(&socket, session, board, document, words.flag("show"), env)
+    let reply = apply_read(&socket, session, board, document, words.flag("show"), env)?;
+    Ok((reply, look))
+}
+
+/// The picture `--snapshot` asks for, of the board a command changed, once it is changed: drawn by the canvas on
+/// `socket` for `session`, as `canvas snapshot` draws it, and written to `out`. It is a call of its own, after the
+/// change: a session's boards are its own, so nothing comes between the two but the agent's own calls, and the
+/// picture's `revision` says which revision it shows.
+struct Look {
+    socket: PathBuf,
+    session: Id,
+    board: Id,
+    out: PathBuf,
+}
+
+impl Look {
+    /// The picture `words` ask for with `--snapshot`, once a file can be written where it names ([`writable`]);
+    /// `None` without it. It is checked before any call, so that a path no file can be written to changes nothing.
+    fn asked(
+        words: &Words,
+        socket: &Path,
+        session: &Id,
+        board: &Id,
+    ) -> Result<Option<Self>, Failure> {
+        words
+            .value(SNAPSHOT)
+            .map(|out| {
+                Ok(Self {
+                    socket: socket.to_owned(),
+                    session: session.clone(),
+                    board: board.clone(),
+                    out: writable(out)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Takes the picture, and gives what `canvas snapshot` prints for it, which says why when there is none: a
+    /// canvas's refusal as it came, so that a code or a field this build does not know keeps its name.
+    fn take(&self) -> Value {
+        let request = Request::Snapshot {
+            board: self.board.clone(),
+            item: None,
+            size: None,
+        };
+        match picture(&self.socket, Some(self.session.clone()), request, &self.out) {
+            Ok(saved) => json!(Answer::Done(saved)),
+            Err(Refusal::Made(failure)) => json!(Answer::Failed(failure)),
+            // INTENTIONAL: the line was read as an answer already, so it reads as JSON; should it not, the failure
+            // read from it stands in.
+            Err(Refusal::Passed { line, failure }) => {
+                serde_json::from_str(&line).unwrap_or_else(|_| json!(Answer::Failed(failure)))
+            }
+        }
+    }
+}
+
+/// What a command that changes a board prints: the canvas's answer as it came, or, with `--snapshot` and the change
+/// done, its result with `snapshot` added: what `canvas snapshot` prints for the picture ([`Look::take`]), whether or
+/// not there is one, for the change stands either way. A refused change takes no picture, and a result that is not an
+/// object, which no canvas gives, is passed on as it came.
+fn looked(made: Result<(Reply, Option<Look>), Failure>) -> Output {
+    match made {
+        Err(failure) => Output::Made(Answer::Failed(failure)),
+        Ok((reply, None)) => Output::Passed(reply),
+        Ok((Reply { line, answer }, Some(look))) => match answer {
+            Answer::Done(Value::Object(mut fields)) => {
+                fields.insert(SNAPSHOT.to_owned(), look.take());
+                Output::Made(Answer::Done(Value::Object(fields)))
+            }
+            answer => Output::Passed(Reply { line, answer }),
+        },
+    }
 }
 
 /// A kit command ([`crate::kit`]): the document it writes from its words, read and checked as `board apply` reads a
 /// file's ([`document::read_text`]), and applied as `board apply` applies it ([`apply_read`]), for the session that
-/// `--session` or `CANVAS_SESSION` names, which is checked before the kit command opens any file. Once the board is
-/// applied, the answer is the canvas's with the fields the kit command adds; any other answer, and a result that is
-/// not an object, which no canvas gives, is the canvas's as it came.
+/// `--session` or `CANVAS_SESSION` names, which is checked before the kit command opens any file, as is the file
+/// `--snapshot` names. Once the board is applied, the answer is the canvas's with the fields the kit command adds, and
+/// `snapshot` for the picture `--snapshot` asks for ([`Look`]); any other answer, and a result that is not an object,
+/// which no canvas gives, is the canvas's as it came.
 fn from_kit(kit: Kit, words: &Words, env: &Env) -> Result<Value, Refusal> {
     let board = kit.board(words)?;
     let session = apply_session(&board, words, env)?;
     let socket = socket_path(|name| env.var(name))?;
+    let look = Look::asked(words, &socket, &session, &board)?;
     let Written {
         document,
         show,
@@ -636,6 +720,9 @@ fn from_kit(kit: Kit, words: &Words, env: &Env) -> Result<Value, Refusal> {
     let mut result = apply_read(&socket, session, board, document, show, env)?.into_result()?;
     if let Value::Object(fields) = &mut result {
         fields.extend(adds);
+        if let Some(look) = look {
+            fields.insert(SNAPSHOT.to_owned(), look.take());
+        }
     }
     Ok(result)
 }
@@ -683,8 +770,8 @@ fn apply_read(
 /// `canvas board patch`: the patch read and checked as far as that can be told without the board, with the files its
 /// puts name ([`document::read_patch`]); the contents the canvas's store lacks put there, as for `board apply`; and
 /// the patch in one call, for the session that `--session` or `CANVAS_SESSION` names, with the canvas's answer as
-/// it came.
-fn patch(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
+/// it came, and the picture `--snapshot` asks for ([`Look`]).
+fn patch(takes: &Takes, words: &Words, env: &Env) -> Result<(Reply, Option<Look>), Failure> {
     let board = id("board", words.argument(0))?;
     let path = document_path(takes, words)?;
     let session = Call::new(
@@ -698,16 +785,18 @@ fn patch(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
     .require_session()?
     .clone();
     let socket = socket_path(|name| env.var(name))?;
+    let look = Look::asked(words, &socket, &session, &board)?;
     let patch = document::read_patch(path, env)?;
     if let Some(refusal) = put_lacking(&socket, &patch.files, env, Failure::patch)? {
-        return Ok(refusal);
+        return Ok((refusal, look));
     }
     let request = Request::BoardPatch {
         board,
         changes: patch.changes,
         show: words.flag("show"),
     };
-    ask(&socket, &Call::new(Some(session), request))
+    let reply = ask(&socket, &Call::new(Some(session), request))?;
+    Ok((reply, look))
 }
 
 /// Where `board apply` and `board patch` read their document: the file `--file` names, or stdin for `--stdin`.
@@ -935,8 +1024,23 @@ fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
     let out = writable(out)?;
     let session = session(words, env)?;
     let socket = socket_path(|name| env.var(name))?;
-    let request = Request::Snapshot { board, item, size };
-    let result = ask(&socket, &Call::new(session, request))?.into_result()?;
+    picture(
+        &socket,
+        session,
+        Request::Snapshot { board, item, size },
+        &out,
+    )
+}
+
+/// The picture `request`, a `snapshot`, asks the canvas on `socket` for, written to `out` ([`write_whole`]); and, in
+/// place of the canvas's answer, which carries the picture, the file it was written to ([`SnapshotSaved`]).
+fn picture(
+    socket: &Path,
+    session: Option<Id>,
+    request: Request,
+    out: &Path,
+) -> Result<Value, Refusal> {
+    let result = ask(socket, &Call::new(session, request))?.into_result()?;
     let taken: SnapshotTaken = serde_json::from_value(result).map_err(|error| {
         Failure::new(
             Code::Internal,
@@ -944,7 +1048,7 @@ fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
             "this is a bug in the canvas or in this command line: report it with the command",
         )
     })?;
-    write_whole(&out, &taken.png.0)?;
+    write_whole(out, &taken.png.0)?;
     Ok(json!(SnapshotSaved {
         path: out.to_string_lossy().into_owned(),
         width: taken.width,
@@ -2352,6 +2456,426 @@ mod tests {
                 ("board_patch", None),
             ]
         );
+    }
+
+    /// A canvas's answer to `snapshot`: a picture of 64x32 whose PNG is `png`, of revision 7.
+    fn taken(png: &[u8]) -> String {
+        serde_json::to_string(&Answer::done(SnapshotTaken {
+            png: Bytes(png.to_vec()),
+            width: 64,
+            height: 32,
+            revision: 7,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn snapshot_after_a_change_is_a_call_of_its_own_whose_picture_the_answer_adds_and_a_refused_change_takes_none()
+     {
+        let dir = TestDir::new("board-snapshot-flag");
+        let socket = dir.join("c.sock");
+        let document = dir.join("board.json");
+        std::fs::write(&document, r#"{"title": "Review"}"#).unwrap();
+        let patch = dir.join("patch.json");
+        std::fs::write(&patch, r#"[{"title": "Review again"}]"#).unwrap();
+        let png = b"\x89PNG not really".to_vec();
+        let canvas_png = png.clone();
+        let canvas = canvas_by_command(&socket, 7, move |call| {
+            let board = call["request"]["board"].as_str().unwrap();
+            match (call["request"]["command"].as_str().unwrap(), board) {
+                ("board_apply", "refused") => serde_json::to_string(&Answer::Failed(Failure::new(
+                    Code::BadDocument,
+                    "the document has 1 problem",
+                    "fix each problem at its place",
+                )))
+                .unwrap(),
+                ("board_apply", _) => json!({"ok": true, "result": {"board": board, "revision": 1, "created": true, "changed": true}}).to_string(),
+                ("board_patch", _) => json!({"ok": true, "result": {"board": board, "revision": 2, "changed": true}}).to_string(),
+                ("snapshot", "large") => serde_json::to_string(&Answer::Failed(Failure::new(
+                    Code::TooLarge,
+                    "the snapshot's PNG is 17000000 bytes, past the 16777216 an answer carries",
+                    "ask for a smaller size",
+                )))
+                .unwrap(),
+                ("snapshot", _) => taken(&canvas_png),
+                (other, _) => panic!("the command line sent `{other}`"),
+            }
+        });
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.clone().into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+        let (document, patch) = (document.to_str().unwrap(), patch.to_str().unwrap());
+        let picture = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let (applied, patched, refused, large) = (
+            picture("applied.png"),
+            picture("patched.png"),
+            picture("refused.png"),
+            picture("large.png"),
+        );
+
+        let apply = run(
+            &args(&[
+                "board",
+                "apply",
+                "review",
+                "--file",
+                document,
+                "--snapshot",
+                &applied,
+            ]),
+            &env,
+        );
+        let patch = run(
+            &args(&[
+                "board",
+                "patch",
+                "review",
+                "--file",
+                patch,
+                "--snapshot",
+                &patched,
+                "--show",
+            ]),
+            &env,
+        );
+        let refusal = run(
+            &args(&[
+                "board",
+                "apply",
+                "refused",
+                "--file",
+                document,
+                "--snapshot",
+                &refused,
+            ]),
+            &env,
+        );
+        let too_large = run(
+            &args(&[
+                "board",
+                "apply",
+                "large",
+                "--file",
+                document,
+                "--snapshot",
+                &large,
+            ]),
+            &env,
+        );
+
+        let result = |output: &Output| match output.answer() {
+            Answer::Done(result) => result.clone(),
+            Answer::Failed(failure) => panic!("failed: {failure:?}"),
+        };
+        assert_eq!(result(&apply)["revision"], 1);
+        assert_eq!(
+            result(&apply)["snapshot"],
+            json!({"ok": true, "result": {"path": applied, "width": 64, "height": 32, "revision": 7}})
+        );
+        assert_eq!(std::fs::read(&applied).unwrap(), png);
+        assert_eq!(result(&patch)["revision"], 2);
+        assert_eq!(
+            result(&patch)["snapshot"]["result"]["path"],
+            patched.as_str()
+        );
+        assert_eq!(std::fs::read(&patched).unwrap(), png);
+        // A refused change takes no picture, and its refusal is printed as it came.
+        assert_eq!(failure(&refusal).code, Code::BadDocument);
+        assert!(matches!(refusal, Output::Passed(_)));
+        assert!(!Path::new(&refused).exists());
+        // A picture the canvas refuses leaves the change standing: the answer says both.
+        assert!(too_large.is_ok());
+        assert_eq!(result(&too_large)["changed"], true);
+        assert_eq!(result(&too_large)["snapshot"]["ok"], false);
+        assert_eq!(result(&too_large)["snapshot"]["error"]["code"], "too_large");
+        assert!(!Path::new(&large).exists());
+
+        let calls = canvas.join().unwrap();
+        let sent: Vec<(&str, &str)> = calls
+            .iter()
+            .map(|call| {
+                (
+                    call["request"]["command"].as_str().unwrap(),
+                    call["request"]["board"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("board_apply", "review"),
+                ("snapshot", "review"),
+                ("board_patch", "review"),
+                ("snapshot", "review"),
+                ("board_apply", "refused"),
+                ("board_apply", "large"),
+                ("snapshot", "large"),
+            ]
+        );
+        assert_eq!(
+            calls[2]["request"]["show"], true,
+            "--show rides with the patch"
+        );
+        for call in calls
+            .iter()
+            .filter(|call| call["request"]["command"] == "snapshot")
+        {
+            assert_eq!(call["session"], "s1");
+            assert_eq!(call["request"].as_object().unwrap().len(), 2, "{call}");
+        }
+    }
+
+    #[test]
+    fn a_picture_that_fails_after_the_change_says_why_as_canvas_snapshot_would_and_without_the_option_the_line_is_the_canvass()
+     {
+        let dir = TestDir::new("board-snapshot-fails");
+        let socket = dir.join("c.sock");
+        let document = dir.join("board.json");
+        std::fs::write(&document, r#"{"title": "Review"}"#).unwrap();
+        let patch = dir.join("patch.json");
+        std::fs::write(&patch, r#"[{"title": "Review again"}]"#).unwrap();
+        // A refusal with a code and a field this build does not know, as a canvas of a later build may give it.
+        let busy = r#"{"ok": false, "error": {"code": "busy", "message": "drawing another picture", "hint": "ask again", "retry_ms": 200}}"#;
+        // Answers with a key no canvas of this build gives, which a line made again would lose.
+        let applied = r#"{"ok": true, "result": {"board": "plain", "revision": 1, "created": true, "changed": true}, "later": 1}"#;
+        let patched = r#"{"ok": true, "result": {"board": "plain", "revision": 2, "changed": true}, "later": 2}"#;
+        let vanish = dir.join("vanish.png");
+        let in_the_way = vanish.clone();
+        let canvas = canvas_by_command(&socket, 6, move |call| {
+            let board = call["request"]["board"].as_str().unwrap();
+            match (call["request"]["command"].as_str().unwrap(), board) {
+                ("board_apply", "plain") => applied.to_owned(),
+                ("board_patch", "plain") => patched.to_owned(),
+                ("board_apply", _) => {
+                    if board == "vanish" {
+                        // A directory comes where the picture was to go, after the command line checked the path.
+                        std::fs::create_dir(&in_the_way).unwrap();
+                    }
+                    json!({"ok": true, "result": {"board": board, "revision": 1, "created": true, "changed": true}}).to_string()
+                }
+                ("snapshot", "busy") => busy.to_owned(),
+                ("snapshot", _) => taken(b"\x89PNG not really"),
+                (other, _) => panic!("the command line sent `{other}`"),
+            }
+        });
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.clone().into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+        let (document, patch) = (document.to_str().unwrap(), patch.to_str().unwrap());
+        let refused = dir.join("busy.png");
+
+        let busy_apply = run(
+            &args(&[
+                "board",
+                "apply",
+                "busy",
+                "--file",
+                document,
+                "--snapshot",
+                refused.to_str().unwrap(),
+            ]),
+            &env,
+        );
+        let vanish_apply = run(
+            &args(&[
+                "board",
+                "apply",
+                "vanish",
+                "--file",
+                document,
+                "--snapshot",
+                vanish.to_str().unwrap(),
+            ]),
+            &env,
+        );
+        let plain_apply = run(
+            &args(&["board", "apply", "plain", "--file", document]),
+            &env,
+        );
+        let plain_patch = run(&args(&["board", "patch", "plain", "--file", patch]), &env);
+
+        // The canvas's refusal of the picture is what `canvas snapshot` prints for it: as it came, its code kept.
+        let Answer::Done(made) = busy_apply.answer() else {
+            panic!("the change failed: {busy_apply:?}");
+        };
+        assert_eq!(made["changed"], true, "{made}");
+        assert_eq!(
+            made["snapshot"],
+            serde_json::from_str::<Value>(busy).unwrap()
+        );
+        assert!(!refused.exists());
+        // A picture that came but could not be written says why, and leaves no part of itself beside the place.
+        assert!(vanish_apply.is_ok());
+        let Answer::Done(made) = vanish_apply.answer() else {
+            panic!("the change failed: {vanish_apply:?}");
+        };
+        assert_eq!(made["snapshot"]["ok"], false, "{made}");
+        assert_eq!(made["snapshot"]["error"]["code"], "io", "{made}");
+        assert!(
+            made["snapshot"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not write the snapshot"),
+            "{made}"
+        );
+        assert!(vanish.is_dir());
+        let parts: Vec<_> = std::fs::read_dir(&*dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(parts.is_empty(), "{parts:?}");
+        // Without --snapshot, the canvas's answer is printed as it came.
+        assert!(matches!(plain_apply, Output::Passed(_)));
+        assert_eq!(plain_apply.line().unwrap(), applied);
+        assert!(matches!(plain_patch, Output::Passed(_)));
+        assert_eq!(plain_patch.line().unwrap(), patched);
+
+        let calls = canvas.join().unwrap();
+        let sent: Vec<(&str, &str)> = calls
+            .iter()
+            .map(|call| {
+                (
+                    call["request"]["command"].as_str().unwrap(),
+                    call["request"]["board"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("board_apply", "busy"),
+                ("snapshot", "busy"),
+                ("board_apply", "vanish"),
+                ("snapshot", "vanish"),
+                ("board_apply", "plain"),
+                ("board_patch", "plain"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_snapshot_path_no_file_can_be_written_to_is_refused_before_the_document_is_read_or_anything_sent()
+     {
+        let dir = TestDir::new("board-snapshot-refused");
+        // No canvas listens, and the document is not there: the path is refused first.
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", dir.join("nobody.sock").into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+        let gone = dir.join("gone.json");
+        let gone = gone.to_str().unwrap();
+        let directory = dir.to_str().unwrap();
+        let nowhere = dir.join("gone").join("look.png");
+        let notes = dir.join("notes.md");
+        std::fs::write(&notes, "# Notes").unwrap();
+        for (line, says) in [
+            (
+                &[
+                    "board",
+                    "apply",
+                    "plan",
+                    "--file",
+                    gone,
+                    "--snapshot",
+                    directory,
+                ][..],
+                "it is a directory",
+            ),
+            (
+                &[
+                    "board",
+                    "patch",
+                    "plan",
+                    "--file",
+                    gone,
+                    "--snapshot",
+                    nowhere.to_str().unwrap(),
+                ][..],
+                "its directory is not there",
+            ),
+            (
+                &[
+                    "show",
+                    notes.to_str().unwrap(),
+                    "--snapshot",
+                    &format!("{directory}/"),
+                ][..],
+                "it names a directory",
+            ),
+        ] {
+            let output = run(&args(line), &env);
+            let failure = failure(&output);
+            assert_eq!(failure.code, Code::Io, "{line:?}: {failure:?}");
+            assert!(
+                failure.message.contains("cannot write the snapshot")
+                    && failure.message.contains(says),
+                "{line:?}: {}",
+                failure.message
+            );
+        }
+    }
+
+    #[test]
+    fn show_with_snapshot_adds_the_picture_of_the_board_to_what_it_says_each_file_became() {
+        let dir = TestDir::new("show-snapshot");
+        let socket = dir.join("c.sock");
+        let notes = dir.join("notes.md");
+        std::fs::write(&notes, "# Notes").unwrap();
+        let look = dir.join("look.png");
+        let png = b"\x89PNG not really".to_vec();
+        let canvas_png = png.clone();
+        let canvas = canvas_by_command(&socket, 3, move |call| {
+            match call["request"]["command"].as_str().unwrap() {
+                "content_has" => json!({"ok": true, "result": {"lacking": []}}).to_string(),
+                "board_apply" => json!({"ok": true, "result": {"board": "show", "revision": 1, "created": true, "changed": true}}).to_string(),
+                "snapshot" => taken(&canvas_png),
+                other => panic!("the command line sent `{other}`"),
+            }
+        });
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+
+        let output = run(
+            &args(&[
+                "show",
+                notes.to_str().unwrap(),
+                "--snapshot",
+                look.to_str().unwrap(),
+            ]),
+            &env,
+        );
+
+        let Answer::Done(result) = output.answer() else {
+            panic!("not shown: {output:?}");
+        };
+        assert_eq!(result["files"][0]["item"], "notes", "{result}");
+        assert_eq!(result["snapshot"]["ok"], true, "{result}");
+        assert_eq!(result["snapshot"]["result"]["path"], look.to_str().unwrap());
+        assert_eq!(std::fs::read(&look).unwrap(), png);
+        let commands: Vec<String> = canvas
+            .join()
+            .unwrap()
+            .iter()
+            .map(|call| call["request"]["command"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(commands, ["content_has", "board_apply", "snapshot"]);
     }
 
     #[test]

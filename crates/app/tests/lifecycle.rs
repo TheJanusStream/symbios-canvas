@@ -306,6 +306,35 @@ fn two_sessions_keep_boards_side_by_side_and_neither_changes_the_others() {
         refused.message
     );
     assert!(!picture.exists());
+
+    // With --snapshot, a change that is made stands though the picture is refused: the answer says both.
+    let document = place.dir.join("plan.json");
+    fs::write(&document, r#"{"title": "The plan, applied"}"#).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "plan",
+        "--file",
+        document.to_str().unwrap(),
+        "--snapshot",
+        picture.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    let made = result(&applied);
+    assert_eq!(made["changed"], true, "{made}");
+    assert_eq!(made["snapshot"]["ok"], false, "{made}");
+    assert_eq!(made["snapshot"]["error"]["code"], "internal");
+    assert!(
+        made["snapshot"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("CANVAS_HEADLESS"),
+        "{made}"
+    );
+    assert!(!picture.exists());
+    let got = place.run(&["board", "get", "plan", "--session", "s1"]);
+    assert_eq!(result(&got)["title"], "The plan, applied");
 }
 
 /// A PNG file of `width` by `height` pixels.
