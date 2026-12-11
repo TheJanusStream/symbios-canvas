@@ -3,8 +3,9 @@
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContexts, egui};
+use symbios_canvas_protocol::{HeldItem, Id, Node};
 
-use crate::boards::{Board, Boards};
+use crate::boards::Boards;
 use crate::shown::{Loader, Shown};
 use crate::tabs::{Tab, Tabs};
 
@@ -53,13 +54,24 @@ pub fn draw(
             });
     }
     egui::CentralPanel::default().show(&mut root, |ui| match tabs.front_tab() {
-        Some(tab) => board(
-            ui,
-            tab,
-            boards.find(&tab.session, &tab.board),
-            &mut shown,
-            &loader,
-        ),
+        Some(tab) => {
+            let found = boards.find(&tab.session, &tab.board);
+            page(
+                ui,
+                &Page {
+                    heading: &tab.heading(),
+                    session: &tab.session,
+                    board: &tab.board,
+                    revision: tab.revision,
+                    items: found
+                        .map(|board| board.items.as_slice())
+                        .unwrap_or_default(),
+                    layout: found.and_then(|board| board.layout.as_ref()),
+                },
+                &mut shown,
+                &loader,
+            );
+        }
         None => {
             ui.centered_and_justified(|ui| {
                 ui.label("No boards yet. An agent puts one here with the canvas command line.");
@@ -102,26 +114,42 @@ fn tab_button(ui: &mut egui::Ui, tab: &Tab, in_front: bool) -> egui::Response {
     response
 }
 
-/// The board in front: its title, where it comes from, and its items as its layout places them, in an area that
-/// scrolls.
-fn board(ui: &mut egui::Ui, tab: &Tab, found: Option<&Board>, shown: &mut Shown, loader: &Loader) {
-    ui.heading(tab.heading());
+/// What a board shows as a page: the board in front, or a board a snapshot draws (crate::snapshot), each from what
+/// it is given rather than from the live board.
+pub struct Page<'a> {
+    /// Its heading ([`crate::tabs::heading`]).
+    pub heading: &'a str,
+    /// The session it belongs to.
+    pub session: &'a Id,
+    /// Its id in its session.
+    pub board: &'a Id,
+    /// The revision it shows.
+    pub revision: u64,
+    /// Its items, in the order they were put.
+    pub items: &'a [HeldItem],
+    /// Its layout; `None` for the default, one column.
+    pub layout: Option<&'a Node>,
+}
+
+/// A board as a page: its heading, the line that says where it comes from, and its items as its layout places them,
+/// in an area that scrolls.
+pub fn page(ui: &mut egui::Ui, page: &Page<'_>, shown: &mut Shown, loader: &Loader) {
+    ui.heading(page.heading);
     ui.label(
         egui::RichText::new(format!(
             "{} / {}, revision {}",
-            tab.session, tab.board, tab.revision
+            page.session, page.board, page.revision
         ))
         .weak(),
     );
     ui.separator();
     egui::ScrollArea::vertical()
         .auto_shrink(false)
-        .show(ui, |ui| match found {
-            Some(board) if !board.items.is_empty() => {
-                shown.draw(ui, &board.items, board.layout.as_ref(), loader);
-            }
-            _ => {
+        .show(ui, |ui| {
+            if page.items.is_empty() {
                 ui.weak("No items yet. An agent puts them here with `canvas item put`.");
+            } else {
+                shown.draw(ui, page.items, page.layout, loader);
             }
         });
 }

@@ -377,7 +377,8 @@ None open (2026-12-11).
 ## Risks to check early
 
 - Waking Bevy's reactive event loop from the socket thread.
-- Off-screen rendering for `snapshot` while the window is minimized under Wayland.
+- Off-screen rendering for `snapshot` while the window is minimized under Wayland. Checked with the owner at the
+  window on 2026-12-11 (#14): snapshots kept answering, each in the same time, while it was minimized, then covered.
 - A hidden Wayland window is sent no frames: clocks and sound must not depend on frames drawn.
 - Sound on the beat: how late a click is when bevy_audio starts it from a frame, measured from a recording, before
   choosing between scheduling ahead and baking the coming bars into one buffer.

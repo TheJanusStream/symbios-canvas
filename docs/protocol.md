@@ -511,9 +511,18 @@ sends it again. It needs no session.
 
 ### snapshot
 
-Renders a board, or with `item` one item of it, off screen to a PNG at `size`, or at the canvas's own size when
-none is given. It works while the window is covered or minimized. The answer carries the PNG, shortened here, and
-the revision it shows:
+Renders a board, or with `item` one item of it, off screen to a PNG, when it is asked and at no other time. The
+board is drawn as the window draws the board in front, without the tabs: its heading, the line that says where it
+comes from, and its items as its layout places them, from the top. One item is drawn alone, with its title and
+caption. The picture is drawn at the window's scale, so that its text is as large as the person sees it, and in the
+window's theme, at `size` (16 to 4096 pixels a side) or, when none is given, at the window's size, each side at
+most 4096: 1280x800 when the window reports none, as a minimized one may. It shows the board as it was when the call
+came, and it works while the window is covered or minimized.
+
+Pictures are taken one at a time, in the order they came. One that cannot be drawn within 20 s of its call is
+refused with `internal`, and one whose PNG would pass the content cap with `too_large`. A canvas without a window
+(`CANVAS_HEADLESS=1`, which is for tests) draws nothing and refuses every snapshot with `internal`, saying so. The
+canvas keeps no copy. The answer carries the PNG, shortened here, and the revision it shows:
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "snapshot", "board": "plan", "size": {"width": 1280, "height": 800}}}

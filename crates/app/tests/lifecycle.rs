@@ -285,6 +285,27 @@ fn two_sessions_keep_boards_side_by_side_and_neither_changes_the_others() {
     );
     let unnamed = place.run(&["board", "list"]);
     assert_eq!(code(&unnamed), Code::SessionRequired);
+
+    // A canvas without a window draws nothing: it refuses a snapshot, says why, and no file is written.
+    let picture = place.dir.join("plan.png");
+    let snapshot = place.run(&[
+        "snapshot",
+        "plan",
+        "--out",
+        picture.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    let Answer::Failed(refused) = snapshot.answer() else {
+        panic!("a canvas without a window took a snapshot");
+    };
+    assert_eq!(refused.code, Code::Internal);
+    assert!(
+        refused.message.contains("CANVAS_HEADLESS"),
+        "{}",
+        refused.message
+    );
+    assert!(!picture.exists());
 }
 
 /// A PNG file of `width` by `height` pixels.

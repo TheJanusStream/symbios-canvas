@@ -1,12 +1,14 @@
 //! The commands: what each one runs, and what it prints.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
     Answer, Bytes, Call, Code, Content, ContentHash, ContentLacking, Failure, Id, Item,
-    PROTOCOL_VERSION, Problem, Request, check_label, socket_path,
+    PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken, check_label,
+    socket_path,
 };
 
 use crate::Env;
@@ -89,6 +91,7 @@ enum Runs {
     Item(OnItem),
     Layout,
     Content(OnContent),
+    Snapshot,
     Kinds,
 }
 
@@ -129,7 +132,7 @@ struct Command {
 pub(crate) const SESSION: &str = "session";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 19] = [
+static COMMANDS: [Command; 20] = [
     Command {
         takes: Takes {
             name: "help",
@@ -380,6 +383,24 @@ static COMMANDS: [Command; 19] = [
     },
     Command {
         takes: Takes {
+            name: "snapshot",
+            usage: "canvas snapshot <board> --out <path> [--item <item>] [--size <width>x<height>] \
+                    [--session <session>]",
+            arguments: &["<board>"],
+            values: &["out", "item", "size", SESSION],
+            flags: &[],
+        },
+        does: "draw one of the session's boards, or with --item one item of it, off screen as the window draws the \
+               board in front, write it as a PNG to the file --out names, and print the file's absolute path, its \
+               size and the board's revision it shows. It is drawn at the window's scale and in its theme, from \
+               the top, at the window's size or at --size, 16 to 4096 pixels a side, and works while the window is \
+               covered or minimized. The file is the agent's: the canvas keeps no copy, and a file there already \
+               is replaced",
+        example: "canvas snapshot plan --out plan.png --size 1280x800",
+        runs: Runs::Snapshot,
+    },
+    Command {
+        takes: Takes {
             name: "kinds",
             usage: "canvas kinds",
             arguments: &[],
@@ -455,6 +476,7 @@ pub fn run(args: &[String], env: &Env) -> Output {
         Runs::Item(on) => item(on, &command.takes, &words, env).into(),
         Runs::Layout => layout(&command.takes, &words, env).into(),
         Runs::Content(on) => in_store(on, &command.takes, &words, env).into(),
+        Runs::Snapshot => snapshot(&command.takes, &words, env).into(),
         Runs::Kinds => {
             let described = match socket_path(|name| env.var(name)) {
                 Ok(socket) => known::describe(&socket),
@@ -890,6 +912,95 @@ fn in_store(on: OnContent, takes: &Takes, words: &Words, env: &Env) -> Result<Re
     ask(&socket, &Call::new(None, request))
 }
 
+/// `canvas snapshot`: the picture the canvas takes of one of the session's boards, or of one item of it, for the
+/// session that `--session` or `CANVAS_SESSION` names, written to the file `--out` names; and, in place of the
+/// canvas's answer, which carries the picture, the file it was written to ([`SnapshotSaved`]). A command line the
+/// request cannot be made from, or an `--out` no file can be written to, is refused before any call.
+fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
+    let board = id("board", words.argument(0))?;
+    let out = words.value("out").ok_or_else(|| {
+        refused(
+            takes,
+            "`snapshot` needs --out, the file to write the PNG to".to_owned(),
+        )
+    })?;
+    let item = words
+        .value("item")
+        .map(|name| id("item", name))
+        .transpose()?;
+    let size = words.value("size").map(str::parse::<Size>).transpose()?;
+    if let Some(size) = &size {
+        size.check()?;
+    }
+    let out = writable(out)?;
+    let session = session(words, env)?;
+    let socket = socket_path(|name| env.var(name))?;
+    let request = Request::Snapshot { board, item, size };
+    let result = ask(&socket, &Call::new(session, request))?.into_result()?;
+    let taken: SnapshotTaken = serde_json::from_value(result).map_err(|error| {
+        Failure::new(
+            Code::Internal,
+            format!("the canvas's answer to `snapshot` does not read: {error}"),
+            "this is a bug in the canvas or in this command line: report it with the command",
+        )
+    })?;
+    write_whole(&out, &taken.png.0)?;
+    Ok(json!(SnapshotSaved {
+        path: out.to_string_lossy().into_owned(),
+        width: taken.width,
+        height: taken.height,
+        revision: taken.revision,
+    }))
+}
+
+/// The file `out` names, as an absolute path, once a file can be written there: its directory is there, and it is
+/// no directory itself.
+fn writable(out: &str) -> Result<PathBuf, Failure> {
+    let cannot = |why: &str| {
+        Failure::new(
+            Code::Io,
+            format!("cannot write the snapshot to `{out}`: {why}"),
+            "name a file in a directory that is there; a relative path starts in the directory the command runs in",
+        )
+    };
+    if out.ends_with(std::path::MAIN_SEPARATOR) {
+        return Err(cannot("it names a directory"));
+    }
+    let path = std::path::absolute(out).map_err(|error| cannot(&error.to_string()))?;
+    if path.is_dir() {
+        return Err(cannot("it is a directory"));
+    }
+    match path.parent() {
+        Some(dir) if dir.is_dir() => Ok(path),
+        _ => Err(cannot("its directory is not there")),
+    }
+}
+
+/// Writes `bytes` to `path` whole: to a file beside it first, which then takes its name, so that the file is never
+/// seen half written, and one there already is replaced only by a whole picture.
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    let beside = path.with_file_name(format!(".{name}.{}.part", std::process::id()));
+    let written = fs::write(&beside, bytes).and_then(|()| fs::rename(&beside, path));
+    if written.is_err() {
+        // INTENTIONAL: the file beside may never have been made; then there is nothing to clear away.
+        let _ = fs::remove_file(&beside);
+    }
+    written.map_err(|error| {
+        Failure::new(
+            Code::Io,
+            format!(
+                "could not write the snapshot to {}: {error}",
+                path.display()
+            ),
+            "check that the directory can be written to, then ask again: the canvas keeps no copy",
+        )
+    })
+}
+
 /// `canvas layout set`: the layout read from a file or stdin, its shape checked here, or with `--default` none,
 /// for the session that `--session` or `CANVAS_SESSION` names, and the canvas's answer as it came.
 fn layout(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
@@ -1026,6 +1137,7 @@ mod tests {
                     "layout set",
                     "content put",
                     "content has",
+                    "snapshot",
                     "kinds"
                 ]
             );
@@ -2415,5 +2527,172 @@ mod tests {
             .collect();
         assert_eq!(found, [("items[1]", Some("gone"), Code::Io)]);
         assert!(missing.message.contains(gone), "{}", missing.message);
+    }
+
+    #[test]
+    fn snapshot_writes_the_picture_to_the_file_and_prints_where_it_is_not_its_bytes() {
+        let dir = TestDir::new("snapshot");
+        let socket = dir.join("c.sock");
+        let png = b"\x89PNG not really".to_vec();
+        let line = serde_json::to_string(&Answer::done(SnapshotTaken {
+            png: Bytes(png.clone()),
+            width: 640,
+            height: 480,
+            revision: 3,
+        }))
+        .unwrap();
+        let canvas = stand_in(&socket, &line);
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+        let out = dir.join("plan.png");
+        // A file there already is replaced whole.
+        std::fs::write(&out, "an older picture").unwrap();
+
+        let output = run(
+            &args(&[
+                "snapshot",
+                "plan",
+                "--out",
+                out.to_str().unwrap(),
+                "--item",
+                "note",
+                "--size",
+                "640x480",
+            ]),
+            &env,
+        );
+
+        let sent: Value = serde_json::from_str(&canvas.join().unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": {"command": "snapshot", "board": "plan", "item": "note", "size": {"width": 640, "height": 480}}})
+        );
+        let Answer::Done(printed) = output.answer() else {
+            panic!("not taken: {output:?}");
+        };
+        assert_eq!(
+            printed,
+            &json!({"path": out.to_str().unwrap(), "width": 640, "height": 480, "revision": 3})
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), png);
+        let names: Vec<String> = std::fs::read_dir(&*dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().all(|name| !name.ends_with(".part")),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_the_canvas_refuses_is_printed_as_it_came_and_writes_no_file() {
+        let dir = TestDir::new("snapshot-refused-by-canvas");
+        let socket = dir.join("c.sock");
+        let line = serde_json::to_string(&Answer::Failed(Failure::new(
+            Code::NoSuchBoard,
+            "this session has no board `plan`",
+            "`canvas board list` lists the session's boards",
+        )))
+        .unwrap();
+        let canvas = stand_in(&socket, &line);
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+        let out = dir.join("plan.png");
+
+        let output = run(
+            &args(&["snapshot", "plan", "--out", out.to_str().unwrap()]),
+            &env,
+        );
+
+        let sent: Value = serde_json::from_str(&canvas.join().unwrap()).unwrap();
+        assert_eq!(
+            sent["request"],
+            json!({"command": "snapshot", "board": "plan"})
+        );
+        assert_eq!(output.line().unwrap(), line);
+        assert!(!output.is_ok());
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn a_snapshot_command_line_that_makes_no_request_or_names_no_file_to_write_is_refused_before_any_call()
+     {
+        // No canvas: a call would fail with `not_running`.
+        let dir = TestDir::new("snapshot-refused");
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", dir.join("c.sock").into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+        let out = dir.join("plan.png");
+        let out = out.to_str().unwrap();
+        let nowhere = dir.join("gone").join("plan.png");
+        let directory = dir.to_str().unwrap();
+        for (line, code, says) in [
+            (&["snapshot", "plan"][..], Code::BadArguments, "needs --out"),
+            (
+                &["snapshot", "fig.png", "--out", out][..],
+                Code::BadId,
+                "the board `fig.png`",
+            ),
+            (
+                &["snapshot", "plan", "--out", out, "--item", "a/b"][..],
+                Code::BadId,
+                "the item `a/b`",
+            ),
+            (
+                &["snapshot", "plan", "--out", out, "--size", "big"][..],
+                Code::BadArguments,
+                "`big` is not a size",
+            ),
+            (
+                &["snapshot", "plan", "--out", out, "--size", "15x800"][..],
+                Code::BadContent,
+                "15x800",
+            ),
+            (
+                &["snapshot", "plan", "--out", out, "--size", "4097x800"][..],
+                Code::BadContent,
+                "4097x800",
+            ),
+            (
+                &["snapshot", "plan", "--out", directory][..],
+                Code::Io,
+                "it is a directory",
+            ),
+            (
+                &["snapshot", "plan", "--out", &format!("{out}/")][..],
+                Code::Io,
+                "it names a directory",
+            ),
+            (
+                &["snapshot", "plan", "--out", nowhere.to_str().unwrap()][..],
+                Code::Io,
+                "its directory is not there",
+            ),
+        ] {
+            let output = run(&args(line), &env);
+            let failure = failure(&output);
+            assert_eq!(failure.code, code, "{line:?}: {failure:?}");
+            assert!(
+                failure.message.contains(says),
+                "{line:?}: {}",
+                failure.message
+            );
+        }
+        assert!(!dir.join("plan.png").exists());
     }
 }

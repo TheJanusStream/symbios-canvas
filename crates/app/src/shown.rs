@@ -347,6 +347,13 @@ impl Shown {
         }
     }
 
+    /// Whether a content it was asked to draw is still being made ready.
+    pub fn waiting(&self) -> bool {
+        self.entries
+            .values()
+            .any(|kept| matches!(kept.entry, Entry::Loading))
+    }
+
     /// Draws a board's items as its layout places them, or one under another when it has none; the items a layout
     /// does not name follow below it, in the order they were put. Each content not yet asked for is asked for, and
     /// again one that failed [`RETRY_AFTER`] ago or more; an image only while its place is in sight.

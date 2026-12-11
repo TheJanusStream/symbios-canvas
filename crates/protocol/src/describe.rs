@@ -27,10 +27,7 @@ pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 /// The requests the protocol has that the canvas of this build does not answer yet, each with the issue or the
 /// milestone that brings it. The canvas refuses them with [`Code::Internal`](crate::Code::Internal) and that reason,
 /// and its description leaves them out of the requests it lists.
-pub const NOT_YET: &[(&str, &str)] = &[
-    ("snapshot", "snapshots arrive with canvas #14"),
-    ("events", "events arrive with milestone M2"),
-];
+pub const NOT_YET: &[(&str, &str)] = &[("events", "events arrive with milestone M2")];
 
 /// The first build of the canvas: the four kinds of milestone M1 and their fields.
 ///

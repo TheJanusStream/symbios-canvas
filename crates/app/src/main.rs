@@ -16,6 +16,7 @@ mod items;
 mod markdown;
 mod persist;
 mod shown;
+mod snapshot;
 mod store;
 mod tabs;
 mod ui;
@@ -143,7 +144,7 @@ fn with_window(
     })
     .add_systems(Startup, (say_versions, spawn_camera))
     .add_systems(EguiPrimaryContextPass, ui::draw)
-    .add_plugins(window_state::plugin)
+    .add_plugins((window_state::plugin, snapshot::plugin))
     .add_systems(Update, say_focus)
     // After Bevy's exit systems, which end the app in `Last` when its window closes, so that the last frame is
     // counted and said.

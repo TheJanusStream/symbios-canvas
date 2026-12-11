@@ -31,6 +31,17 @@ const TAB_TITLE_CHARS: usize = 40;
 /// How many characters of a title the board in front shows as its heading.
 const HEADING_CHARS: usize = 300;
 
+/// A board's title as the board in front shows it, in the window and in a snapshot: without space around it, cut
+/// after [`HEADING_CHARS`] characters, and the board's id when the title is blank, as a title is free text.
+pub fn heading<'a>(title: &'a str, board: &'a Id) -> Cow<'a, str> {
+    let title = title.trim();
+    if title.is_empty() {
+        Cow::Borrowed(board.as_str())
+    } else {
+        cut(title, HEADING_CHARS)
+    }
+}
+
 impl Tab {
     /// Whether the tab is marked: an agent changed its board, or asked the person to look at it, since the person
     /// last looked.
@@ -38,15 +49,9 @@ impl Tab {
         self.revision > self.seen || self.called
     }
 
-    /// The title as the board in front shows it: without space around it, cut after [`HEADING_CHARS`] characters,
-    /// and the board's id when the title is blank, as a title is free text.
+    /// The title as the board in front shows it ([`heading`]).
     pub fn heading(&self) -> Cow<'_, str> {
-        let title = self.title.trim();
-        if title.is_empty() {
-            Cow::Borrowed(self.board.as_str())
-        } else {
-            cut(title, HEADING_CHARS)
-        }
+        heading(&self.title, &self.board)
     }
 
     /// The title as the tab shows it: on one line, cut after [`TAB_TITLE_CHARS`] characters, and the board's id

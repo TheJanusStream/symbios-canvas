@@ -37,11 +37,16 @@ impl Inbox {
 #[derive(Resource)]
 pub struct Started(pub Instant);
 
-/// Answers every call waiting, in the order they came.
+/// Answers every call waiting, in the order they came. A `snapshot` is taken over a few frames, and answered once its
+/// picture is taken ([`crate::snapshot`]); it shows the board as this call's turn finds it.
 ///
 /// Exclusive, as later requests may need any part of the world; a frame with nothing waiting costs one `try_recv`.
 pub fn answer_calls(world: &mut World) {
     for envelope in world.resource::<Inbox>().take() {
+        if matches!(envelope.call.request, Request::Snapshot { .. }) {
+            crate::snapshot::ask(world, &envelope.call, envelope.reply);
+            continue;
+        }
         let answer = answer(world, &envelope.call, envelope.kept);
         // INTENTIONAL: the client may have stopped waiting; there is nobody left to tell.
         let _ = envelope.reply.send(answer);
@@ -179,6 +184,13 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
                     "`{}` reached the app, and the socket's thread answers it",
                     call.request.command()
                 ),
+                "this is a bug in the canvas: report it with the command",
+            ));
+        }
+        Request::Snapshot { .. } => {
+            return Err(Failure::new(
+                Code::Internal,
+                "`snapshot` was to be answered in one frame, and a picture takes several",
                 "this is a bug in the canvas: report it with the command",
             ));
         }
@@ -378,9 +390,34 @@ mod tests {
     }
 
     #[test]
-    fn a_request_this_build_cannot_answer_yet_says_which_issue_brings_it() {
+    fn a_request_this_build_cannot_answer_yet_says_which_milestone_brings_it() {
         let (mut world, calls) = world_with_inbox();
         let answer = ask(
+            &calls,
+            Request::Events {
+                since: 0,
+                wait_secs: 0,
+            },
+        );
+
+        answer_calls(&mut world);
+
+        let Answer::Failed(failure) = answer.try_recv().unwrap() else {
+            panic!("events was answered");
+        };
+        assert_eq!(failure.code, Code::Internal);
+        assert!(
+            failure.message.contains("`events`") && failure.message.contains("M2"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn a_snapshot_is_taken_over_frames_and_not_answered_in_the_frame_it_came() {
+        let (mut world, calls) = world_with_inbox();
+        // A canvas without a window has no snapshots: it refuses at once, and says why.
+        let headless = ask(
             &calls,
             Request::Snapshot {
                 board: id("plan"),
@@ -388,18 +425,29 @@ mod tests {
                 size: None,
             },
         );
-
         answer_calls(&mut world);
-
-        let Answer::Failed(failure) = answer.try_recv().unwrap() else {
-            panic!("snapshot was answered");
+        let Answer::Failed(failure) = headless.try_recv().unwrap() else {
+            panic!("a canvas without a window took a snapshot");
         };
-        assert_eq!(failure.code, Code::Internal);
         assert!(
-            failure.message.contains("`snapshot`") && failure.message.contains("#14"),
+            failure.message.contains("CANVAS_HEADLESS"),
             "{}",
             failure.message
         );
+
+        // With a window, the call waits its turn for a picture; the frame does not answer it.
+        world.init_resource::<crate::snapshot::Snapshots>();
+        done(from(&mut world, Some("s1"), board_new("plan", "The plan")));
+        let taken = ask(
+            &calls,
+            Request::Snapshot {
+                board: id("plan"),
+                item: None,
+                size: None,
+            },
+        );
+        answer_calls(&mut world);
+        assert!(matches!(taken.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
     /// A request of every command the protocol has, in its order.

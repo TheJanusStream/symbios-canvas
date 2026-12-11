@@ -16,9 +16,10 @@ changes in one call; `canvas show notes.md plot.png` puts files on a board with 
 keeps its own copy of each content, so a board does not miss a source file you delete, and a file travels once:
 `board apply`, `board patch` and `show` send only the files the canvas lacks, and `content put` keeps one by itself,
 which `item put --hash` then names on any board. Every change is a revision on disk: boards survive a restart at
-their latest revision, and `board get <id> --revision N` reads an older one back.
-Snapshots arrive with the rest of M1 ([../plan.md](../plan.md), "Milestones"), and the person's side with M2; until
-then `canvas` refuses their commands as `unknown_command`. This page grows with every milestone and says what works.
+their latest revision, and `board get <id> --revision N` reads an older one back. `canvas snapshot` draws a board,
+or one item of it, as the window shows it, to a PNG you can read, also while the window is minimized.
+The person's side arrives with M2 ([../plan.md](../plan.md), "Milestones"); until then `canvas` refuses its
+commands as `unknown_command`. This page grows with every milestone and says what works.
 
 | Topic | Read it before |
 | --- | --- |
@@ -106,7 +107,9 @@ then `canvas` refuses their commands as `unknown_command`. This page grows with 
    row's nodes share its width by `weight`; a column's take the height their content needs. Items the layout does
    not name follow below it; a document without a layout, or `canvas layout set plan --default`, shows one column.
 4. Look at what you made before the person does: `canvas snapshot plan --out plan.png`, then read the picture. A
-   table cut off or an image shrunk to a stamp is found here.
+   table cut off or an image shrunk to a stamp is found here. The picture is the window's size and shows the board
+   from the top, as the person first sees it; `--item <item>` draws one item alone, and `--size 1280x800` another
+   size. It prints the file's `path` and the `revision` it shows, never the picture's bytes.
 5. Tell the person, where you talk with them, what is on the board and what to look at. `canvas board show plan`
    brings its tab to the front inside the canvas, and `--show` on `board apply` or `board patch` does so in the same
    call as the change.
