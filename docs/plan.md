@@ -14,9 +14,10 @@ that move in time, and controls for the person to answer with. The agents are th
 partner. It is two-way: the person answers on the canvas (presses a button, moves a slider, picks an item, points
 at a spot, writes) and the agent reads that back. One canvas serves every agent session on the machine.
 
-The app is meant to settle. It knows a small set of general building blocks and performs what a board describes.
-What keeps growing is on the CLI's side: the kit, commands that turn an intent (a chord chart, a question, a deck
-of slides) into a board. A new kit command needs no new canvas, so the canvas runs on while its kit is written.
+The app is meant to settle. It knows a small set of general building blocks, and from M6 the Symbios family's own
+kinds, and performs what a board describes. What keeps growing is on the CLI's side: the kit, commands that turn an
+intent (a chord chart, a question, a deck of slides) into a board. A new kit command needs no new canvas, so the
+canvas runs on while its kit is written.
 
 It follows the pattern of the Overlands agent client (symbios-overlands, `docs/agent/README.md` and `src/agent/`):
 a long-running app, a CLI that talks to it over a local socket, one JSON object printed per command.
@@ -115,7 +116,8 @@ the canvas performs it.
 - **A small canvas, a growing kit.** A new use is first tried as a kit command over the blocks the canvas has. A
   block is added to the canvas only when the kit cannot do without it, and then as general as it can be made: a
   drawing kind, not a chord-chart kind. Knowledge of a subject (music theory, a chart's axes, the colours of code)
-  lives in the kit; the canvas knows shapes, values and time.
+  lives in the kit; the canvas knows shapes, values and time. The one exception is the Symbios family's content,
+  which gets kinds of its own in the app (M6, the owner's decision of 2026-12-11).
 - **One command per intent.** A whole board goes up in one call and a small change is a small call, because every
   command is one more round of an agent's turn.
 - **One JSON object per command** on stdout: `{"ok": true, "result": ...}` or `{"ok": false, "error": ...}`, exit
@@ -301,7 +303,7 @@ person's work.
 - **M5 3D**: scenes of models and solids in views, points and notes on a surface, nodes and cameras that move on
   tracks, linked views for before | after. Use 3 works in 3D.
 - **M6 Symbios content**: avatars, L-system plants, shapes, terrain, textures and synth patches from the family's
-  crates: in the app or from the kit, by open decision 2.
+  crates, each a kind of the app's own behind its Cargo feature (#26), by the owner's decision of 2026-12-11.
 - **M7 Curation and reach**: history, pinning, archiving and retention; a later session finds and continues its
   boards; decks and animations exported; an MCP server for agents without a shell.
 
@@ -336,21 +338,35 @@ owner's words, and the owner can overrule each:
 5. Content travels once, by hash; a board document is small and can be applied again and again.
 6. The protocol number stays through additions, so that a newer CLI works with the canvas that is running.
 
+## Owner decisions (2026-12-11)
+
+Asked in chat, each with a recommendation; the owner answered the same day. Decisions 1 and 2 are not the ones
+recommended.
+
+1. **Whose words count in a chat on the canvas: the console's.** A line the person types into a session's chat
+   counts as the console does, confirmations included: a "yes" there confirms a step as one on the console would
+   (a harness's own permission prompt still waits on the console). A line in another session's chat is data to
+   every other session. Recommended was the person's word, with anything destructive or outward-facing still
+   confirmed on the console. The rule is in `docs/agent/README.md`. What follows for the chat (#45), as Claude's
+   design: only the person writes a line, so no request, board, control or action sets or prefills the chat's
+   field, and a line arrives as an event of its own, never as an `answer`; the field names the session it speaks
+   to, because a line sent to the wrong board now has full effect.
+2. **Symbios content: in the app.** The family's content (avatars, L-system plants, shapes, terrain, textures,
+   synth patches) gets kinds of its own in the app, each behind its Cargo feature (#26): it is live in the window,
+   with no export step. The owner accepts that a move in one of those crates means rebuilding and restarting the
+   canvas. Boards survive a restart (#13) and the CLI learns what the running canvas knows (#38), so a restart
+   costs the person a moment and nothing else; while boards are in use, it is the person's call. Recommended were
+   files from the kit (glTF, PNG, WAV), with an adapter only for what cannot travel as a file.
+3. **Which use first: use 2, everyday work.** The milestones keep their order, as recommended.
+4. **Confirmed as M1 built them:** the caps (4,096 bytes for a title, caption or alt; 1,000 items a board; a layout
+   of 4,096 nodes and 32 deep; 250,000 table cells a call; 1,000 changes a patch); the version rule for `since`
+   (after a release, the first change that adds a kind or a field raises the workspace version to the next build,
+   or to a pre-release of it, and the owner chooses the number released); and two dependency changes (serde_json's
+   `raw_value` feature, and serde used directly by the CLI).
+
 ## Open decisions (the owner's)
 
-1. **Whose words count in a chat on the canvas.** `docs/agent/README.md` says today: what the person writes on a
-   board is theirs and is about the board; anything with consequences beyond the board is confirmed where the agent
-   takes its instructions. Use 2 makes the canvas such a place. An agent's harness treats what a command prints as
-   data unless its person has said otherwise, so this needs the owner's word, written into the agent docs.
-   Recommended: a line the person writes in a session's chat is the person speaking to that session, as on the
-   console; anything destructive or outward-facing is still confirmed on the console.
-2. **Symbios content: in the app or from the kit.** Decision 2 builds on the family's crates; decision 8 wants a
-   canvas that settles. Every adapter linked into the app is a reason to rebuild and restart it when that crate
-   moves. Recommended: the kit generates files the general kinds show (glTF, PNG, WAV), and an adapter goes into
-   the app only for what cannot travel as a file, such as a face that talks live. What each crate can write today
-   is not checked yet; that is M6's first task.
-3. **Which use first.** The order above serves use 2 first. If the guitar matters more, M2's chat, code and notes
-   can wait until after M4; the rest of M2 is needed either way.
+None open (2026-12-11).
 
 ## Not planned, noted
 
@@ -368,6 +384,8 @@ owner's words, and the owner can overrule each:
 - The drawing kind's renderer: egui's painter fills convex paths only (epaint 0.36.2, `PathShape`); filled concave
   shapes need a tessellator.
 - egui companion crates (Markdown, plots) on the egui version that bevy_egui 0.43 brings.
+- The family's Bevy crates on the app's Bevy version: every kind of M6 links one, so the canvas moves to a new Bevy
+  only together with them, or with that kind's feature off. All are on Bevy 0.20 today (2026-12-11).
 - The cost of drawing every frame while a clock runs, against the idle figures of #7.
 - The building blocks proving too few, so that each new use changes the canvas after all: the count of `app` and
   `kit` issues shows it.
