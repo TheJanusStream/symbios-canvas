@@ -8,7 +8,9 @@
 //! `symbios-canvas-protocol`.
 //!
 //! With `CANVAS_HEADLESS=1` in its environment it runs without a window, for tests: it answers on its socket, draws
-//! nothing, and sleeps between calls as the window does.
+//! nothing, and sleeps between calls as the window does. With `CANVAS_HEADLESS=render` it runs without a window too,
+//! but renders off screen and so takes snapshots, for tests that look at pixels: on a GPU, or on a software renderer
+//! such as Mesa's lavapipe where there is none ([`Mode`]).
 
 mod boards;
 mod control;
@@ -29,9 +31,10 @@ use std::time::{Duration, Instant};
 use bevy::app::{PluginsState, TaskPoolPlugin, TerminalCtrlCHandlerPlugin};
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
-use bevy::window::{ExitSystems, WindowFocused};
-use bevy::winit::{UpdateMode, WinitSettings};
-use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
+use bevy::render::RenderPlugin;
+use bevy::window::{ExitCondition, ExitSystems, WindowFocused};
+use bevy::winit::{UpdateMode, WinitPlugin, WinitSettings};
+use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass};
 use symbios_canvas_protocol::{
     MAX_STORE_BYTES, PROTOCOL_VERSION, data_dir, socket_path, state_dir,
 };
@@ -68,13 +71,13 @@ fn main() -> AppExit {
         Err(message) => return refuse(&message),
     };
     let mut app = App::new();
-    let waker = if headless(env) {
-        without_window(&mut app)
-    } else {
-        match with_window(&mut app, env, &store) {
+    let waker = match mode(env) {
+        Mode::Window => match with_window(&mut app, env, &store) {
             Ok(waker) => waker,
             Err(message) => return refuse(&message),
-        }
+        },
+        Mode::Headless => without_window(&mut app, false),
+        Mode::Rendering => without_window(&mut app, true),
     };
     // Once the log is set up, so that a revision passed over as the boards load is said in it.
     let boards = match Boards::open(disk) {
@@ -112,9 +115,25 @@ fn refuse(message: &str) -> AppExit {
     AppExit::error()
 }
 
-/// Whether to run without a window: `CANVAS_HEADLESS=1`.
-fn headless(env: impl Fn(&str) -> Option<OsString>) -> bool {
-    env("CANVAS_HEADLESS").is_some_and(|value| value == "1")
+/// How the canvas runs, as `CANVAS_HEADLESS` says ([`mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// With its window: the person's canvas. `CANVAS_HEADLESS` unset, or set to anything but the values below.
+    Window,
+    /// Without a window or a renderer, for tests: `CANVAS_HEADLESS=1`.
+    Headless,
+    /// Without a window, rendering off screen so that it takes snapshots, for tests that look at pixels:
+    /// `CANVAS_HEADLESS=render`.
+    Rendering,
+}
+
+/// The mode `CANVAS_HEADLESS` asks for.
+fn mode(env: impl Fn(&str) -> Option<OsString>) -> Mode {
+    match env("CANVAS_HEADLESS") {
+        Some(value) if value == "1" => Mode::Headless,
+        Some(value) if value == "render" => Mode::Rendering,
+        _ => Mode::Window,
+    }
 }
 
 /// The canvas with its window: the person's view of the boards, whose contents a loader reads from `store`.
@@ -155,27 +174,58 @@ fn with_window(
     Ok(waker)
 }
 
-/// The canvas without a window, for tests: the socket, the log and Ctrl+C, and a loop that sleeps until a call or
-/// Ctrl+C wakes it ([`run_headless`]).
-fn without_window(app: &mut App) -> control::Waker {
+/// The canvas without a window, for tests: the socket, the log and Ctrl+C, and a loop that sleeps until something
+/// wakes it ([`run_headless`]). One that `renders` has the window's renderer and egui too, without winit, which only a
+/// window needs: it draws nothing of its own, and takes snapshots as the canvas with a window takes them
+/// ([`snapshot`]), each in its own egui context.
+fn without_window(app: &mut App, renders: bool) -> control::Waker {
     let (wake, wakes) = mpsc::channel();
     let ctrl_c = wake.clone();
     TerminalCtrlCHandlerPlugin::register_exit_handler(move || {
         // INTENTIONAL: a loop that has ended needs no waking.
         let _ = ctrl_c.send(());
     });
-    app.add_plugins((
-        TaskPoolPlugin::default(),
-        LogPlugin::default(),
-        TerminalCtrlCHandlerPlugin,
-    ))
-    .add_systems(Startup, say_versions)
-    .set_runner(move |app| run_headless(app, &wakes));
+    if renders {
+        app.add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: None,
+                    // With no window, the default would end the app at its first frame.
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                })
+                // A pipeline is compiled in the frame that first needs it, before that frame renders. egui draws
+                // nothing while its pipeline is being compiled, and without a window no display paces the frames:
+                // a picture's few settled frames could pass, and the picture be read back empty, while a software
+                // renderer still compiled.
+                .set(RenderPlugin {
+                    synchronous_pipeline_compilation: true,
+                    ..default()
+                })
+                .disable::<WinitPlugin>(),
+        )
+        .add_plugins(EguiPlugin::default())
+        // Only a picture's camera has an egui context, made with it; none is the primary.
+        .insert_resource(EguiGlobalSettings {
+            auto_create_primary_context: false,
+            ..default()
+        })
+        .add_plugins(snapshot::plugin);
+    } else {
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            LogPlugin::default(),
+            TerminalCtrlCHandlerPlugin,
+        ));
+    }
+    app.add_systems(Startup, say_versions)
+        .set_runner(move |app| run_headless(app, &wakes));
     control::Waker::Headless(wake)
 }
 
-/// The headless canvas's loop: a frame, then sleep until a call or Ctrl+C wakes it, as the window's loop sleeps
-/// until an event. Wake-ups that come during a frame make one more frame between them.
+/// The headless canvas's loop: a frame, then sleep until something wakes it, as the window's loop sleeps until an
+/// event: a call, Ctrl+C, and in a canvas that renders a picture under way, frame after frame, and the loaders of what
+/// it shows. Wake-ups that come during a frame make one more frame between them.
 fn run_headless(mut app: App, wakes: &mpsc::Receiver<()>) -> AppExit {
     // As Bevy's own runners do: plugins that build their parts in the background finish first.
     if app.plugins_state() != PluginsState::Cleaned {

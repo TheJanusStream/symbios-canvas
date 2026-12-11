@@ -36,11 +36,13 @@ jobs:
       # Building the window needs Wayland's client library, which wayland-sys looks for when it builds, and
       # libxkbcommon, winit's keyboard companion. No ALSA and no udev: the Bevy features the canvas builds bring
       # neither (`cargo tree -i alsa-sys` and `cargo tree -i libudev-sys` find nothing), and X11 is loaded when a
-      # window opens, never at build time. The tests run the canvas headless, which draws nothing: no GPU is needed.
-      - name: Install system packages for the window
+      # window opens, never at build time. The tests run the canvas without a window; the one that looks at pixels
+      # (#16) renders without one too, and the runner has no GPU: it renders on lavapipe, Mesa's software Vulkan
+      # (mesa-vulkan-drivers), through the Vulkan loader (libvulkan1).
+      - name: Install system packages for the window and the renderer
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libvulkan1 mesa-vulkan-drivers
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -54,6 +56,18 @@ jobs:
       # `--no-fail-fast`, so that one failure does not hide the next.
       - name: tests
         run: cargo test --workspace --no-fail-fast
+
+      # An end-to-end test that fails keeps its place in the temp directory (crates/app/tests/lifecycle.rs). Its
+      # pictures and the canvas's log go up with the run, so that a picture lavapipe drew can be looked at.
+      - name: Keep what a failed test left
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-test-places
+          path: |
+            /tmp/scl-*/*.png
+            /tmp/scl-*/state/symbios-canvas/*.log
+          if-no-files-found: ignore
 
       # Each rustdoc run starts from an empty target/doc, as in the gate. The public run sees what the private one
       # cannot: a public item's link to a private one.

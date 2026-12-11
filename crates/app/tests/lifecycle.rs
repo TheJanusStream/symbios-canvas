@@ -1,5 +1,20 @@
 //! The canvas's life, end to end: the command line's `start`, `status`, `stop` and `restart` against the real app,
 //! run without a window (`CANVAS_HEADLESS=1`), so that a test never opens one on the desktop it runs on.
+//!
+//! One test looks at pixels: its canvas renders without a window (`CANVAS_HEADLESS=render`), on the GPU, or on CI on
+//! Mesa's software Vulkan, and what its snapshots show is checked against what its board holds. On this machine they
+//! are held against goldens too, as symbios-avatar holds its own (`docs/instruments.md` there, "Goldens"): kept in
+//! `crates/app/tests/golden/`, which git ignores, and never committed (owner, 2026-12-10). Bless them on the tree as
+//! it was before a change, check after, and read the numbers rather than the verdict:
+//!
+//! ```sh
+//! CANVAS_GOLDEN=bless cargo test --offline -p symbios-canvas --test lifecycle snapshots_ -- --nocapture
+//! cargo test --offline -p symbios-canvas --test lifecycle snapshots_ -- --nocapture
+//! ```
+//!
+//! With no golden, as on a fresh clone or on CI, there is nothing to hold them against, and the test says so on
+//! stderr, which `--nocapture` shows. A test that fails keeps its place, the pictures and the canvas's log in it, and
+//! says where.
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -25,10 +40,22 @@ const APP: &str = env!("CARGO_BIN_EXE_symbios-canvas");
 struct Place {
     dir: PathBuf,
     pids: RefCell<Vec<u32>>,
+    /// What `CANVAS_HEADLESS` says to the canvases started here: `1`, or `render` for pixels.
+    headless: &'static str,
 }
 
 impl Place {
     fn new(name: &str) -> Self {
+        Self::headless(name, "1")
+    }
+
+    /// A place whose canvases render without a window (`CANVAS_HEADLESS=render`), so that their snapshots can be
+    /// looked at.
+    fn rendering(name: &str) -> Self {
+        Self::headless(name, "render")
+    }
+
+    fn headless(name: &str, headless: &'static str) -> Self {
         let dir = std::env::temp_dir().join(format!("scl-{name}-{}", std::process::id()));
         // INTENTIONAL: usually there is nothing to remove.
         let _ = fs::remove_dir_all(&dir);
@@ -36,6 +63,7 @@ impl Place {
         Self {
             dir,
             pids: RefCell::new(Vec::new()),
+            headless,
         }
     }
 
@@ -44,7 +72,7 @@ impl Place {
         vec![
             ("CANVAS_SOCKET", self.socket().into_os_string()),
             ("CANVAS_APP", APP.into()),
-            ("CANVAS_HEADLESS", "1".into()),
+            ("CANVAS_HEADLESS", self.headless.into()),
             ("XDG_STATE_HOME", self.dir.join("state").into_os_string()),
             ("XDG_DATA_HOME", self.dir.join("data").into_os_string()),
             ("RUST_LOG", "info".into()),
@@ -91,7 +119,14 @@ impl Drop for Place {
                 .arg(pid.to_string())
                 .status();
         }
-        let _ = fs::remove_dir_all(&self.dir);
+        if thread::panicking() {
+            eprintln!(
+                "the test failed; its place is kept, the canvas's log and any pictures in it: {}",
+                self.dir.display()
+            );
+        } else {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -1328,4 +1363,321 @@ fn files_go_up_in_one_short_command_each_the_kind_its_name_says_and_the_same_fil
         (&json!(1), 2),
         "the refusal changed nothing"
     );
+}
+
+/// The most a channel of a picture may differ from what it shows and still count as the same: two steps of sRGB, over
+/// the float wobble two renderers disagree by, as symbios-avatar's goldens allow.
+const STEPS: u8 = 2;
+
+/// The share of a picture's pixels that may be past [`STEPS`] from its golden, as symbios-avatar's goldens allow.
+const GOLDEN_SHARE: f64 = 0.005;
+
+/// An image of `width` by `height` pixels of noise from `seed`, each pixel unlike its neighbours, so that a picture
+/// holds it in one place only: a small integer hash, the same on every machine.
+fn noise(width: u32, height: u32, seed: u32) -> image::RgbImage {
+    image::RgbImage::from_fn(width, height, |x, y| {
+        let mut hash = x.wrapping_mul(0x9E37_79B9)
+            ^ y.wrapping_mul(0x85EB_CA6B)
+            ^ seed.wrapping_mul(0xC2B2_AE35);
+        hash ^= hash >> 15;
+        hash = hash.wrapping_mul(0x2C1B_3C6D);
+        hash ^= hash >> 12;
+        let [red, green, blue, _] = hash.to_le_bytes();
+        image::Rgb([red, green, blue])
+    })
+}
+
+/// `image` as a PNG file.
+fn png_of(image: &image::RgbImage) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let mut file = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut file)
+        .write_image(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    file
+}
+
+/// The picture in the PNG file at `path`, which is `width` by `height`.
+fn picture(path: &Path, width: u32, height: u32) -> image::RgbImage {
+    let picture = image::open(path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+        .to_rgb8();
+    assert_eq!(picture.dimensions(), (width, height), "{}", path.display());
+    picture
+}
+
+/// Each place where `picture` shows `part`, every channel within [`STEPS`], with the largest difference of a channel
+/// there.
+fn find(picture: &image::RgbImage, part: &image::RgbImage) -> Vec<(u32, u32, u8)> {
+    let (width, height) = part.dimensions();
+    let (across, down) = picture.dimensions();
+    if width > across || height > down {
+        return Vec::new();
+    }
+    (0..=down - height)
+        .flat_map(|y| (0..=across - width).map(move |x| (x, y)))
+        .filter_map(|(x, y)| off_by(picture, part, x, y).map(|worst| (x, y, worst)))
+        .collect()
+}
+
+/// The largest difference of a channel between `part` and the place of `picture` at `x`, `y`; `None` as soon as one
+/// is past [`STEPS`].
+fn off_by(picture: &image::RgbImage, part: &image::RgbImage, x: u32, y: u32) -> Option<u8> {
+    let mut worst = 0;
+    for (dx, dy, pixel) in part.enumerate_pixels() {
+        let there = picture.get_pixel(x + dx, y + dy);
+        for (ours, theirs) in pixel.0.iter().zip(there.0) {
+            let off = ours.abs_diff(theirs);
+            if off > STEPS {
+                return None;
+            }
+            worst = worst.max(off);
+        }
+    }
+    Some(worst)
+}
+
+/// Checks that `picture`, of the board of the test below, shows `before` and `after` side by side at their own size,
+/// each where its half of the row starts, with text above them, on the dark theme's ground; and says on stderr where
+/// they are and how far their pixels are off.
+fn shows_the_two_up(picture: &image::RgbImage, before: &image::RgbImage, after: &image::RgbImage) {
+    let width = picture.width();
+    let (left, right) = (find(picture, before), find(picture, after));
+    assert_eq!(left.len(), 1, "{width} wide: before at {left:?}");
+    assert_eq!(right.len(), 1, "{width} wide: after at {right:?}");
+    let ((left_x, left_y, left_off), (right_x, right_y, right_off)) = (left[0], right[0]);
+    eprintln!(
+        "{width} wide: before at ({left_x}, {left_y}), after at ({right_x}, {right_y}); their pixels at most \
+         {left_off} and {right_off} steps off"
+    );
+    assert_eq!(left_y, right_y, "side by side");
+    // The panel's margin and egui's spacing are 8 points, 8 pixels at the scale of a canvas without a window: two
+    // cells of equal weight, 8 apart.
+    assert_eq!(left_x, 8);
+    assert_eq!(right_x, 8 + (width - 3 * 8) / 2 + 8);
+    let ground = picture.get_pixel(width - 1, picture.height() - 1);
+    assert!(
+        ground.0.iter().all(|channel| channel.abs_diff(27) <= STEPS),
+        "the ground is {ground:?}, not the dark theme's panel"
+    );
+    let text = (0..left_y)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            picture
+                .get_pixel(x, y)
+                .0
+                .iter()
+                .any(|&channel| channel > 120)
+        })
+        .count();
+    assert!(text > 200, "{text} light pixels above the images: no text?");
+}
+
+/// Where this machine keeps the goldens. Git ignores the directory, and a golden is never committed (owner,
+/// 2026-12-10).
+fn goldens() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden")
+}
+
+/// Holds `picture` against its golden `name`: with `CANVAS_GOLDEN=bless` it becomes the golden; without, it is
+/// checked against the golden there is, and the numbers are said on stderr. A picture too far off is kept beside its
+/// golden as `<name>.drift.png`, to be looked at, and what is wrong is given back; a drift kept from an earlier check
+/// goes once the picture matches again. With no golden there is nothing to check.
+fn against_golden(name: &str, picture: &image::RgbImage) -> Option<String> {
+    let golden = goldens().join(format!("{name}.png"));
+    let drift = goldens().join(format!("{name}.drift.png"));
+    if std::env::var_os("CANVAS_GOLDEN").is_some_and(|value| value == "bless") {
+        fs::create_dir_all(goldens()).unwrap();
+        picture.save(&golden).unwrap();
+        // INTENTIONAL: usually there is no drift to remove.
+        let _ = fs::remove_file(&drift);
+        eprintln!("golden {name}: blessed, {}", golden.display());
+        return None;
+    }
+    if !golden.exists() {
+        eprintln!(
+            "golden {name}: none at {}; bless one with CANVAS_GOLDEN=bless, on the tree as it was before a change",
+            golden.display()
+        );
+        return None;
+    }
+    // A golden that is there but cannot be read, as one an interrupted bless left, fails rather than passes unseen.
+    let blessed = match image::open(&golden) {
+        Ok(blessed) => blessed.to_rgb8(),
+        Err(error) => {
+            return Some(format!(
+                "golden {name}: {} cannot be read ({error}): bless again",
+                golden.display()
+            ));
+        }
+    };
+    if blessed.dimensions() != picture.dimensions() {
+        picture.save(&drift).unwrap();
+        return Some(format!(
+            "golden {name}: blessed at {:?}, the picture is {:?}, kept as {}: bless again",
+            blessed.dimensions(),
+            picture.dimensions(),
+            drift.display()
+        ));
+    }
+    let (mut past, mut worst) = (0_u32, 0_u8);
+    for (ours, theirs) in picture.pixels().zip(blessed.pixels()) {
+        let off = ours
+            .0
+            .iter()
+            .zip(theirs.0)
+            .map(|(ours, theirs)| ours.abs_diff(theirs))
+            .max()
+            .unwrap_or(0);
+        worst = worst.max(off);
+        past += u32::from(off > STEPS);
+    }
+    let share = f64::from(past) / f64::from(picture.width() * picture.height());
+    eprintln!(
+        "golden {name}: {past} pixels past {STEPS} steps ({:.3} %), the worst channel {worst} steps off",
+        share * 100.0
+    );
+    if share <= GOLDEN_SHARE {
+        // INTENTIONAL: usually there is no drift to remove.
+        let _ = fs::remove_file(&drift);
+        return None;
+    }
+    picture.save(&drift).unwrap();
+    Some(format!(
+        "golden {name}: {:.3} % of its pixels are past {STEPS} steps, more than {:.1} %: look at {} beside {}, and \
+         bless again only if the change was meant",
+        share * 100.0,
+        GOLDEN_SHARE * 100.0,
+        drift.display(),
+        golden.display()
+    ))
+}
+
+#[test]
+fn snapshots_of_a_canvas_that_renders_without_a_window_show_its_board_pixel_for_pixel() {
+    let place = Place::rendering("pictures");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let (before, after) = (noise(96, 64, 1), noise(96, 64, 2));
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    fs::write(file("before.png"), png_of(&before)).unwrap();
+    fs::write(file("after.png"), png_of(&after)).unwrap();
+    let document = json!({
+        "title": "Pictures",
+        "items": [
+            {"id": "intro", "content": {"kind": "markdown", "markdown": "# Before and after\n\nTwo images in a row, then a table and a note."}},
+            {"id": "before", "title": "Before", "content": {"kind": "image", "file": path("before.png"), "alt": "noise"}},
+            {"id": "after", "title": "After", "content": {"kind": "image", "file": path("after.png"), "alt": "other noise"}},
+            {"id": "numbers", "content": {"kind": "table", "columns": ["kind", "count"], "rows": [["image", 2], ["table", 1]]}},
+            {"id": "note", "content": {"kind": "text", "text": "A note under the row."}}
+        ],
+        "layout": {"column": [
+            {"item": "intro"},
+            {"row": [{"item": "before"}, {"item": "after"}]},
+            {"item": "numbers"},
+            {"item": "note"}
+        ]}
+    });
+    fs::write(file("pictures.json"), document.to_string()).unwrap();
+
+    // The board goes up and is looked at in one command. Without a window, and with no size asked for, the picture
+    // is 1280x800.
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "pictures",
+        "--file",
+        &path("pictures.json"),
+        "--snapshot",
+        &path("board.png"),
+        "--session",
+        "s1",
+    ]);
+    let made = result(&applied);
+    assert_eq!(made["revision"], 1, "{made}");
+    assert_eq!(made["snapshot"]["ok"], true, "{made}");
+    assert_eq!(
+        (
+            &made["snapshot"]["result"]["width"],
+            &made["snapshot"]["result"]["height"],
+            &made["snapshot"]["result"]["revision"]
+        ),
+        (&json!(1280), &json!(800), &json!(1)),
+        "{made}"
+    );
+    let board = picture(&file("board.png"), 1280, 800);
+    shows_the_two_up(&board, &before, &after);
+
+    // At a size of its own, and one item alone across its picture, under its title.
+    let small = place.run(&[
+        "snapshot",
+        "pictures",
+        "--out",
+        &path("small.png"),
+        "--size",
+        "640x400",
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&small)["revision"], 1);
+    let small = picture(&file("small.png"), 640, 400);
+    shows_the_two_up(&small, &before, &after);
+    let alone = place.run(&[
+        "snapshot",
+        "pictures",
+        "--item",
+        "after",
+        "--out",
+        &path("alone.png"),
+        "--size",
+        "320x200",
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&alone)["width"], 320);
+    let alone = picture(&file("alone.png"), 320, 200);
+    let found = find(&alone, &after);
+    assert_eq!(found.len(), 1, "after alone at {found:?}");
+    assert_eq!(found[0].0, 8);
+    assert!(found[0].1 > 8, "under its title: {found:?}");
+    assert!(find(&alone, &before).is_empty());
+
+    // A patch is looked at in the same command too, and the picture shows the new revision.
+    fs::write(
+        file("patch.json"),
+        r#"[{"set": {"item": "after", "caption": "The same noise, captioned"}}]"#,
+    )
+    .unwrap();
+    let patched = place.run(&[
+        "board",
+        "patch",
+        "pictures",
+        "--file",
+        &path("patch.json"),
+        "--snapshot",
+        &path("patched.png"),
+        "--session",
+        "s1",
+    ]);
+    let made = result(&patched);
+    assert_eq!(made["revision"], 2, "{made}");
+    assert_eq!(made["snapshot"]["result"]["revision"], 2, "{made}");
+    let patched = picture(&file("patched.png"), 1280, 800);
+    shows_the_two_up(&patched, &before, &after);
+    // Not `assert_ne!`, which would print both pictures, a million pixels each.
+    assert!(patched != board, "the caption does not show");
+
+    // Every golden is checked before any drift fails the test, so that each one's numbers are said.
+    let drifted: Vec<String> = [("board-640x400", &small), ("item-320x200", &alone)]
+        .into_iter()
+        .filter_map(|(name, picture)| against_golden(name, picture))
+        .collect();
+    assert!(drifted.is_empty(), "{}", drifted.join("\n"));
 }

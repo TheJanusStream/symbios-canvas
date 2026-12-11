@@ -16,7 +16,12 @@
 //! What a picture draws follows from the [`Page`] it is given, not from the live board, so that a page can later
 //! carry a state and clock positions too (canvas #51). Pictures are taken one at a time, in the order they were
 //! asked for; one that cannot be read back within [`SNAPSHOT_WITHIN`] of being asked for is refused, as its call
-//! stops waiting soon after. A canvas without a window draws nothing, and refuses every snapshot ([`ask`]).
+//! stops waiting soon after.
+//!
+//! A canvas without a renderer (`CANVAS_HEADLESS=1`, for tests) draws nothing, and refuses every snapshot ([`ask`]).
+//! One rendering without a window (`CANVAS_HEADLESS=render`, for tests that look at pixels) takes them as the canvas
+//! with a window does, at [`FALLBACK_SIZE`] when the call names no size, at 1 pixel per point and in the dark theme:
+//! what a window of that size and scale would show, pixel for pixel.
 
 use std::collections::VecDeque;
 use std::sync::mpsc;
@@ -60,7 +65,8 @@ const SETTLED_FRAMES: u32 = 3;
 /// MiB after a picture of the largest size.
 const RELEASE_FRAMES: u32 = 12;
 
-/// The size of a picture taken while the window reports none, as a minimized window may.
+/// The size of a picture taken while the window reports none, as a minimized window may, or by a canvas that renders
+/// without a window.
 const FALLBACK_SIZE: Size = Size {
     width: 1280,
     height: 800,
@@ -77,8 +83,8 @@ struct SnapshotPass;
 #[derive(Component)]
 struct SnapshotCamera;
 
-/// Adds snapshots to the canvas with a window. A canvas without one has no renderer to take them with: it never adds
-/// this, and [`ask`] refuses them.
+/// Adds snapshots to a canvas that renders: the one with a window, and one rendering without a window for tests. A
+/// canvas without a renderer has nothing to take them with: it never adds this, and [`ask`] refuses them.
 pub fn plugin(app: &mut App) {
     app.init_resource::<Snapshots>()
         .add_systems(SnapshotPass, draw)
@@ -124,7 +130,9 @@ struct Look {
 
 impl Look {
     /// The window's look as it is now. A window that reports no size, as a minimized one may, is taken as
-    /// [`FALLBACK_SIZE`]; one of a side past [`Size::MAX`] as that side's most.
+    /// [`FALLBACK_SIZE`]; one of a side past [`Size::MAX`] as that side's most. A canvas without a window, which
+    /// renders for tests, has no primary egui context either: its look is [`FALLBACK_SIZE`] at 1 pixel per point, in
+    /// the dark theme.
     fn of_window(world: &mut World) -> Self {
         let size = world
             .query_filtered::<&Window, With<PrimaryWindow>>()
@@ -237,9 +245,10 @@ fn asked(world: &mut World, call: &Call) -> Result<(Page, Size, Look), Failure> 
     if !world.contains_resource::<Snapshots>() {
         return Err(Failure::new(
             Code::Internal,
-            "this canvas runs without a window (`CANVAS_HEADLESS=1`, which is for tests) and draws nothing, so it \
-             takes no snapshot",
-            "take snapshots from a canvas with its window: run `canvas restart` without `CANVAS_HEADLESS` set",
+            "this canvas runs without a window or a renderer (`CANVAS_HEADLESS=1`, which is for tests) and draws \
+             nothing, so it takes no snapshot",
+            "take snapshots from a canvas with its window: run `canvas restart` without `CANVAS_HEADLESS` set; a \
+             test that looks at pixels starts the canvas with `CANVAS_HEADLESS=render`",
         ));
     }
     if let Some(size) = size {

@@ -526,8 +526,11 @@ came, and it works while the window is covered or minimized.
 
 Pictures are taken one at a time, in the order they came. One that cannot be drawn within 20 s of its call is
 refused with `internal`, and one whose PNG would pass the content cap with `too_large`. A canvas without a window
-(`CANVAS_HEADLESS=1`, which is for tests) draws nothing and refuses every snapshot with `internal`, saying so. The
-canvas keeps no copy. The answer carries the PNG, shortened here, and the revision it shows:
+or a renderer (`CANVAS_HEADLESS=1`, which is for tests) draws nothing and refuses every snapshot with `internal`,
+saying so. One started with `CANVAS_HEADLESS=render`, for tests that look at pixels, renders without a window: its
+pictures are what a window of their size would show, at 1 pixel per point and in the dark theme, and 1280x800 when
+the call names no size. The canvas keeps no copy. The answer carries the PNG, shortened here, and the revision it
+shows:
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "snapshot", "board": "plan", "size": {"width": 1280, "height": 800}}}
