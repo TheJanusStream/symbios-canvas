@@ -156,10 +156,11 @@ fn prepare(call: &Call, store: &Store) -> Result<Option<Kept>, Failure> {
             title,
             items: document,
             layout,
+            state,
             ..
         } => {
             call.require_session()?;
-            items::keep_document(store, title.as_deref(), document, layout.as_ref())
+            items::keep_document(store, title.as_deref(), document, layout.as_ref(), state)
                 .map(|held| Some(Kept::Items(held)))
         }
         Request::BoardPatch { changes, .. } => {
@@ -332,7 +333,9 @@ mod tests {
                 title: None,
                 items,
                 layout: None,
+                state: Default::default(),
                 show: false,
+                reset_state: false,
             };
             let call = Call::new(session.map(|name| Id::new(name).unwrap()), request);
             format!("{}\n", serde_json::to_string(&call).unwrap())

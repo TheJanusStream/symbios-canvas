@@ -85,6 +85,13 @@ impl Failure {
         Self::problems_in("patch", problems)
     }
 
+    /// The failure for a call whose values have `problems`, of which there is at least one: a `state_set`'s, each at
+    /// its value's place, such as `values.bpm`, or the value an `item_put`'s control shows, at `item.content.value`:
+    /// as [`Failure::document`] says it, of the call.
+    pub fn values(problems: Vec<Problem>) -> Self {
+        Self::problems_in("call", problems)
+    }
+
     fn problems_in(what: &str, problems: Vec<Problem>) -> Self {
         let first = problems.first().map_or_else(String::new, |first| {
             format!(": {}: {}", first.at, first.message)
@@ -123,8 +130,9 @@ impl Failure {
 /// `canvas board patch` reads: where it is, and what is wrong there, as a [`Failure`] of its own says it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
-    /// Where in the document: `title`, `items`, `items[2]` for the third item, `layout`, `changes[2]` for the third
-    /// change of a patch, or for a document that does not read, its line and column.
+    /// Where in the document: `title`, `items`, `items[2]` for the third item, `layout`, `state`, `state.bpm` for
+    /// the starting value of `bpm`, `changes[2]` for the third change of a patch, `values.bpm` for the value of `bpm`
+    /// in a `state_set`, or for a document that does not read, its line and column.
     pub at: String,
     /// The id of the item the problem is in, when it has one that reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +188,8 @@ pub enum Code {
     NoSuchItem,
     /// The board has no revision of that number.
     NoSuchRevision,
+    /// The board's document declares no value of that name in its `state`.
+    NoSuchState,
     /// The canvas's store has no content of that hash, or only a copy the disk spoiled: put it with `content_put`,
     /// which mends a spoiled copy too.
     NoSuchContent,
@@ -192,8 +202,10 @@ pub enum Code {
     /// Content past [`MAX_CONTENT_BYTES`](crate::MAX_CONTENT_BYTES), a table past its caps, or a call line past
     /// its cap.
     TooLarge,
-    /// A document with problems, such as a `board_apply` or a `board_patch` call: nothing was changed, and the
-    /// failure's [`problems`](Failure::problems) list every problem found, each with its place and its own code.
+    /// A document with problems, such as a `board_apply` or a `board_patch` call, a `state_set` whose values have
+    /// problems, or an `item_put` whose control shows a value its board's state does not declare, or one of another
+    /// type: nothing was changed, and the failure's [`problems`](Failure::problems) list every problem found, each
+    /// with its place and its own code.
     BadDocument,
     /// The canvas's store has no room for more content.
     StoreFull,
@@ -208,7 +220,7 @@ pub enum Code {
 
 impl Code {
     /// Every code a failure carries, from the canvas or from the command line: all but [`Code::Unknown`].
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::UnknownCommand,
         Self::BadArguments,
         Self::BadRequest,
@@ -220,6 +232,7 @@ impl Code {
         Self::NoSuchBoard,
         Self::NoSuchItem,
         Self::NoSuchRevision,
+        Self::NoSuchState,
         Self::NoSuchContent,
         Self::BadContent,
         Self::BadLayout,
@@ -244,6 +257,7 @@ impl Code {
             Self::NoSuchBoard => "no_such_board",
             Self::NoSuchItem => "no_such_item",
             Self::NoSuchRevision => "no_such_revision",
+            Self::NoSuchState => "no_such_state",
             Self::NoSuchContent => "no_such_content",
             Self::BadContent => "bad_content",
             Self::BadLayout => "bad_layout",
@@ -424,6 +438,7 @@ mod tests {
             (Code::NoSuchBoard, "no_such_board"),
             (Code::NoSuchItem, "no_such_item"),
             (Code::NoSuchRevision, "no_such_revision"),
+            (Code::NoSuchState, "no_such_state"),
             (Code::NoSuchContent, "no_such_content"),
             (Code::BadContent, "bad_content"),
             (Code::BadLayout, "bad_layout"),
@@ -506,5 +521,31 @@ mod tests {
         // Any other failure has none, and leaves the field out.
         let plain = serde_json::to_value(failure()).unwrap();
         assert_eq!(plain.get("problems"), None);
+    }
+
+    #[test]
+    fn a_state_set_with_problems_says_them_of_the_call() {
+        let problems = vec![Problem::new(
+            "values.bpm",
+            None,
+            Failure::new(
+                Code::NoSuchState,
+                "the board `plan` declares no `bpm`",
+                "declare it",
+            ),
+        )];
+
+        let values = Failure::values(problems);
+
+        assert_eq!(values.code, Code::BadDocument);
+        assert_eq!(
+            values.message,
+            "the call has a problem, and nothing was changed: values.bpm: the board `plan` declares no `bpm`"
+        );
+        assert!(
+            values.hint.contains("send the call again"),
+            "{}",
+            values.hint
+        );
     }
 }

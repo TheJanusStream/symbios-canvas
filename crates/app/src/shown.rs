@@ -12,6 +12,8 @@
 //! document, and a table's first rows, up to [`SHOWN_CELLS`] cells of at most [`SHOWN_CELL_CHARS`] characters each.
 //! The caps apply as a content is made ready, so that no frame lays out more than they allow. The store keeps the
 //! whole content, and the item says how much more there is.
+//!
+//! A control has no content to make ready: it is drawn at once, with the board's values ([`Controls`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -25,6 +27,7 @@ use bevy_egui::egui;
 use symbios_canvas_protocol::{Cell, HeldContent, HeldItem, Id, Node, Part, StoredTable};
 
 use crate::control::Waker;
+use crate::controls::Controls;
 use crate::items;
 use crate::markdown::{self, Block};
 use crate::store::Store;
@@ -49,7 +52,7 @@ const SHOWN_ROWS: usize = 500;
 const SHOWN_CELL_CHARS: usize = 200;
 
 /// How many characters of an item's title, of its caption, and of an image's words an item shows.
-const SHOWN_LABEL_CHARS: usize = 500;
+pub(crate) const SHOWN_LABEL_CHARS: usize = 500;
 
 /// How many bytes of contents the window keeps ready besides those of the board in front, which it always keeps.
 const KEPT_BYTES: usize = 512 * 1024 * 1024;
@@ -177,13 +180,15 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn of(content: &HeldContent) -> (&str, Self) {
-        match content {
+    /// The hash and the kind of a content to make ready; none for a control, which has none.
+    fn of(content: &HeldContent) -> Option<(&str, Self)> {
+        Some(match content {
             HeldContent::Text { hash, .. } => (hash, Self::Text),
             HeldContent::Markdown { hash, .. } => (hash, Self::Markdown),
             HeldContent::Image { hash, .. } => (hash, Self::Image),
             HeldContent::Table { hash, .. } => (hash, Self::Table),
-        }
+            HeldContent::Control(_) => return None,
+        })
     }
 }
 
@@ -356,28 +361,30 @@ impl Shown {
 
     /// Draws a board's items as its layout places them, or one under another when it has none; the items a layout
     /// does not name follow below it, in the order they were put. Each content not yet asked for is asked for, and
-    /// again one that failed [`RETRY_AFTER`] ago or more; an image only while its place is in sight.
+    /// again one that failed [`RETRY_AFTER`] ago or more; an image only while its place is in sight. Each control is
+    /// drawn by `controls`, with the board's values, which takes what the person changes through it.
     pub fn draw(
         &mut self,
         ui: &mut egui::Ui,
         items: &[HeldItem],
         layout: Option<&Node>,
         loader: &Loader,
+        controls: &mut Controls<'_>,
     ) {
         self.frame += 1;
         match layout {
             Some(layout) => {
                 let by_id: HashMap<&Id, &HeldItem> =
                     items.iter().map(|item| (&item.id, item)).collect();
-                self.draw_node(ui, layout, &by_id, loader);
+                self.draw_node(ui, layout, &by_id, loader, controls);
                 let named: HashSet<&Id> = layout.items().into_iter().collect();
                 for item in items.iter().filter(|item| !named.contains(&item.id)) {
-                    self.draw_item(ui, item, loader);
+                    self.draw_item(ui, item, loader, controls);
                 }
             }
             None => {
                 for item in items {
-                    self.draw_item(ui, item, loader);
+                    self.draw_item(ui, item, loader, controls);
                 }
             }
         }
@@ -393,21 +400,22 @@ impl Shown {
         node: &Node,
         items: &HashMap<&Id, &HeldItem>,
         loader: &Loader,
+        controls: &mut Controls<'_>,
     ) {
         match &node.part {
             // The board checks a layout as it is set, and removing an item takes it out of the layout; a layout read
             // back from disk is not checked again, so an item it names that the board lacks is passed over.
             Part::Item(id) => {
                 if let Some(item) = items.get(id) {
-                    self.draw_item(ui, item, loader);
+                    self.draw_item(ui, item, loader, controls);
                 }
             }
             Part::Column(children) => {
                 for child in children {
-                    self.draw_node(ui, child, items, loader);
+                    self.draw_node(ui, child, items, loader, controls);
                 }
             }
-            Part::Row(children) => self.draw_row(ui, children, items, loader),
+            Part::Row(children) => self.draw_row(ui, children, items, loader, controls),
         }
     }
 
@@ -420,6 +428,7 @@ impl Shown {
         children: &[Node],
         items: &HashMap<&Id, &HeldItem>,
         loader: &Loader,
+        controls: &mut Controls<'_>,
     ) {
         let gap = ui.spacing().item_spacing.x;
         let gaps = gap * children.len().saturating_sub(1) as f32;
@@ -444,7 +453,7 @@ impl Shown {
                 egui::Rect::from_x_y_ranges(cell.x_range(), clip.y_range()).intersect(clip),
             );
             cell_ui.set_width(width);
-            self.draw_node(&mut cell_ui, child, items, loader);
+            self.draw_node(&mut cell_ui, child, items, loader, controls);
             lowest = lowest.max(cell_ui.min_rect().bottom());
             left += width + gap;
         }
@@ -456,8 +465,14 @@ impl Shown {
         ));
     }
 
-    /// Draws one item: its title, its content and its caption, one under another.
-    fn draw_item(&mut self, ui: &mut egui::Ui, item: &HeldItem, loader: &Loader) {
+    /// Draws one item: its title, its content or its control, and its caption, one under another.
+    fn draw_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        loader: &Loader,
+        controls: &mut Controls<'_>,
+    ) {
         ui.add_space(8.0);
         if let Some(title) = &item.title {
             ui.add(
@@ -486,6 +501,7 @@ impl Shown {
                     }
                 }
             }
+            HeldContent::Control(control) => controls.draw(ui, &item.id, control),
             _ => draw_entry(ui, self.kept(&item.content, loader), item),
         }
         if let Some(caption) = &item.caption {
@@ -501,9 +517,11 @@ impl Shown {
     }
 
     /// A content as the window has it, now drawn: asked for when it was not yet, or when it failed [`RETRY_AFTER`]
-    /// ago or more.
+    /// ago or more. A control has none, and is never asked for: [`Shown::draw_item`] draws it with its values.
     fn kept(&mut self, content: &HeldContent, loader: &Loader) -> &Entry {
-        let (hash, kind) = Kind::of(content);
+        let Some((hash, kind)) = Kind::of(content) else {
+            return &Entry::Loading;
+        };
         let frame = self.frame;
         let kept = self
             .entries
@@ -676,7 +694,7 @@ mod tests {
     use super::*;
     use crate::control::tests::TestDir;
     use crate::items::tests::png;
-    use symbios_canvas_protocol::{Id, MAX_STORE_BYTES};
+    use symbios_canvas_protocol::{Id, MAX_STORE_BYTES, State};
 
     fn held(
         store: &Store,
@@ -700,7 +718,13 @@ mod tests {
         let ctx = egui::Context::default();
         // No renderer takes the frames' textures; egui wants that said.
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            shown.draw(ui, items, None, &loader)
+            shown.draw(
+                ui,
+                items,
+                None,
+                &loader,
+                &mut Controls::still(&State::new()),
+            )
         })
         .textures_delta
         .clear();
@@ -712,7 +736,13 @@ mod tests {
         }
         ctx.run_ui(egui::RawInput::default(), |ui| {
             shown.take_ready(&loader, ui.ctx());
-            shown.draw(ui, items, None, &loader);
+            shown.draw(
+                ui,
+                items,
+                None,
+                &loader,
+                &mut Controls::still(&State::new()),
+            );
         })
         .textures_delta
         .clear();
@@ -868,7 +898,13 @@ mod tests {
 
         // No renderer takes the frames' textures; egui wants that said.
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            shown.draw(ui, &items, None, &loader)
+            shown.draw(
+                ui,
+                &items,
+                None,
+                &loader,
+                &mut Controls::still(&State::new()),
+            )
         })
         .textures_delta
         .clear();
@@ -884,7 +920,13 @@ mod tests {
         }
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             shown.take_ready(&loader, ui.ctx());
-            shown.draw(ui, &items, None, &loader);
+            shown.draw(
+                ui,
+                &items,
+                None,
+                &loader,
+                &mut Controls::still(&State::new()),
+            );
         });
         let textures = output.textures_delta.set.len();
         output.textures_delta.clear();
@@ -954,13 +996,21 @@ mod tests {
         };
 
         // No renderer takes the frames' textures; egui wants that said.
-        ctx.run_ui(screen, |ui| shown.draw(ui, &items, None, &loader))
-            .textures_delta
-            .clear();
+        ctx.run_ui(screen, |ui| {
+            shown.draw(
+                ui,
+                &items,
+                None,
+                &loader,
+                &mut Controls::still(&State::new()),
+            )
+        })
+        .textures_delta
+        .clear();
 
         let asked: Vec<usize> = (0..items.len())
             .filter(|&number| {
-                let (hash, kind) = Kind::of(&items[number].content);
+                let (hash, kind) = Kind::of(&items[number].content).unwrap();
                 shown.entries.contains_key(&(hash.to_owned(), kind))
             })
             .collect();
@@ -1050,7 +1100,13 @@ mod tests {
 
         // No renderer takes the frames' textures; egui wants that said.
         ctx.run_ui(screen(), |ui| {
-            shown.draw(ui, &items, Some(&layout), &loader)
+            shown.draw(
+                ui,
+                &items,
+                Some(&layout),
+                &loader,
+                &mut Controls::still(&State::new()),
+            )
         })
         .textures_delta
         .clear();
@@ -1062,7 +1118,13 @@ mod tests {
         }
         let mut output = ctx.run_ui(screen(), |ui| {
             shown.take_ready(&loader, ui.ctx());
-            shown.draw(ui, &items, Some(&layout), &loader);
+            shown.draw(
+                ui,
+                &items,
+                Some(&layout),
+                &loader,
+                &mut Controls::still(&State::new()),
+            );
         });
         output.textures_delta.clear();
 
@@ -1146,7 +1208,13 @@ mod tests {
         let ctx = egui::Context::default();
 
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            shown.draw(ui, &items, Some(&layout), &loader)
+            shown.draw(
+                ui,
+                &items,
+                Some(&layout),
+                &loader,
+                &mut Controls::still(&State::new()),
+            )
         });
         output.textures_delta.clear();
 
@@ -1228,7 +1296,10 @@ mod tests {
             b"the plan",
         )];
         let mut shown = draw_until_ready(store.clone(), &items);
-        let key = (Kind::of(&items[0].content).0.to_owned(), Kind::Text);
+        let key = (
+            Kind::of(&items[0].content).unwrap().0.to_owned(),
+            Kind::Text,
+        );
         let failed = |at: Instant| Kept {
             entry: Entry::Failed {
                 why: "spoiled".into(),
@@ -1242,7 +1313,13 @@ mod tests {
         let ctx = egui::Context::default();
         let draw = |shown: &mut Shown| {
             ctx.run_ui(egui::RawInput::default(), |ui| {
-                shown.draw(ui, &items, None, &loader)
+                shown.draw(
+                    ui,
+                    &items,
+                    None,
+                    &loader,
+                    &mut Controls::still(&State::new()),
+                )
             })
             .textures_delta
             .clear();

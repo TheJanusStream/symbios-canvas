@@ -13,7 +13,7 @@ pub struct Takes {
     /// How to run it, for `canvas help` and for the hint of a failure.
     pub usage: &'static str,
     /// The arguments it needs, in order, as the usage names them. The last may end in `...`, such as `<hash>...`:
-    /// then it takes one word or more.
+    /// then it takes one word or more; written in brackets, such as `[<name>...]`, it takes none or more.
     pub arguments: &'static [&'static str],
     /// The options it takes with a value, without their `--`.
     pub values: &'static [&'static str],
@@ -88,7 +88,7 @@ impl Words {
         let takes_more = takes
             .arguments
             .last()
-            .is_some_and(|last| last.ends_with("..."));
+            .is_some_and(|last| last.trim_end_matches(']').ends_with("..."));
         if let Some(extra) = read
             .arguments
             .get(takes.arguments.len())
@@ -110,7 +110,11 @@ impl Words {
                 },
             ));
         }
-        if let Some(missing) = takes.arguments.get(read.arguments.len()) {
+        if let Some(missing) = takes
+            .arguments
+            .get(read.arguments.len())
+            .filter(|missing| !missing.starts_with('['))
+        {
             return Err(refused(takes, format!("`{}` needs {missing}", takes.name)));
         }
         Ok(read)
@@ -238,6 +242,25 @@ mod tests {
         assert_eq!(read.arguments_from(0), words(&["a", "b", "c"]));
         assert_eq!(read.arguments_from(3), Vec::<String>::new());
         assert!(none.message.contains("needs <hash>..."), "{}", none.message);
+    }
+
+    #[test]
+    fn a_last_argument_in_brackets_takes_none_or_more() {
+        const GET_STATE: Takes = Takes {
+            name: "state get",
+            usage: "canvas state get <board> [<name>...]",
+            arguments: &["<board>", "[<name>...]"],
+            values: &[],
+            flags: &[],
+        };
+
+        let all = Words::read(&GET_STATE, &words(&["song"])).unwrap();
+        let some = Words::read(&GET_STATE, &words(&["song", "bpm", "key"])).unwrap();
+        let none = Words::read(&GET_STATE, &[]).unwrap_err();
+
+        assert_eq!(all.arguments_from(1), Vec::<String>::new());
+        assert_eq!(some.arguments_from(1), words(&["bpm", "key"]));
+        assert!(none.message.contains("needs <board>"), "{}", none.message);
     }
 
     #[test]

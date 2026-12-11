@@ -1,9 +1,13 @@
 //! Patches: small changes to a board, applied in their order, together or not at all, as one revision
 //! (`board_patch`).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{Code, Failure, Id, Item, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, Node, check_label};
+use crate::{
+    Code, Failure, Id, Item, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, Node, StateValue, check_label,
+};
 
 /// One change of a `board_patch`: an object of one key, which names it.
 ///
@@ -13,11 +17,13 @@ use crate::{Code, Failure, Id, Item, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, No
 /// {"set": {"item": "after", "caption": "0.26.3"}}
 /// {"layout": {"row": [{"item": "before"}, {"item": "after"}]}}
 /// {"title": "Before and after"}
+/// {"state": {"bpm": 120, "swing": null}}
 /// ```
 ///
 /// `put`, `remove` and `layout` do what `item_put`, `item_remove` and `layout_set` do, and `title` what `board_new`
 /// does to a board there is; `set` gives an item on the board new words, and leaves its content and its place as they
-/// are. Each change meets the board as the changes before it left it.
+/// are; `state` declares names of the board's state, as a document's `state` does. Each change meets the board as the
+/// changes before it left it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
@@ -32,11 +38,16 @@ pub enum Change {
     Layout(Option<Node>),
     /// Set the title on the board's tab.
     Title(String),
+    /// Declare names of the board's state, each with its starting value, or with `null` declare a name no more,
+    /// which takes its value away. A name the board declares already keeps its value when the starting value is of
+    /// its type, and starts again from the starting value when it is not; a new name starts from it. The board's
+    /// state holds at most [`MAX_STATE_NAMES`](crate::MAX_STATE_NAMES) names after the change.
+    State(#[serde(deserialize_with = "crate::state::names")] BTreeMap<Id, Option<StateValue>>),
 }
 
 impl Change {
     /// Every change's name, as its key writes it.
-    pub const NAMES: [&'static str; 5] = ["put", "remove", "set", "layout", "title"];
+    pub const NAMES: [&'static str; 6] = ["put", "remove", "set", "layout", "title", "state"];
 
     /// The item the change is about, when it is about one: the item its problem is in.
     pub fn item(&self) -> Option<&Id> {
@@ -44,7 +55,7 @@ impl Change {
             Self::Put(item) => Some(&item.id),
             Self::Remove(id) => Some(id),
             Self::Set(set) => Some(&set.item),
-            Self::Layout(_) | Self::Title(_) => None,
+            Self::Layout(_) | Self::Title(_) | Self::State(_) => None,
         }
     }
 }
@@ -215,12 +226,21 @@ mod tests {
             &Change::Title("Before and after".into()),
             json!({"title": "Before and after"}),
         );
+        round_trip(
+            &Change::State(BTreeMap::from([
+                (id("bpm"), Some(StateValue::Number(120.0))),
+                (id("key"), Some(StateValue::Text("Am".into()))),
+                (id("swing"), None),
+            ])),
+            json!({"state": {"bpm": 120, "key": "Am", "swing": null}}),
+        );
         for (change, name) in [
             json!({"put": {"id": "a", "content": {"kind": "text", "text": ""}}}),
             json!({"remove": "a"}),
             json!({"set": {"item": "a", "caption": "b"}}),
             json!({"layout": null}),
             json!({"title": "a"}),
+            json!({"state": {"a": true}}),
         ]
         .iter()
         .zip(Change::NAMES)
@@ -238,12 +258,20 @@ mod tests {
             json!({"move": "a"}),
             json!("remove"),
             json!({"set": {"item": "a", "content": {"kind": "text", "text": ""}}}),
+            json!({"state": {"bpm": [90]}}),
+            json!({"state": {"a b": 1}}),
+            json!({"state": [["bpm", 90]]}),
         ] {
             assert!(
                 serde_json::from_str::<Change>(&wire.to_string()).is_err(),
                 "{wire} reads"
             );
         }
+        // A name given twice in one change is in doubt, and is refused rather than read as its last value.
+        let twice = serde_json::from_str::<Change>(r#"{"state": {"bpm": 90, "bpm": 120}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(twice.contains("the name `bpm` is given twice"), "{twice}");
     }
 
     #[test]
@@ -307,11 +335,12 @@ mod tests {
             Change::Set(set("b")),
             Change::Layout(None),
             Change::Title("t".into()),
+            Change::State(BTreeMap::from([(id("bpm"), None)])),
         ];
         let items: Vec<Option<&str>> = changes
             .iter()
             .map(|change| change.item().map(Id::as_str))
             .collect();
-        assert_eq!(items, [Some("a"), Some("b"), None, None]);
+        assert_eq!(items, [Some("a"), Some("b"), None, None, None]);
     }
 }

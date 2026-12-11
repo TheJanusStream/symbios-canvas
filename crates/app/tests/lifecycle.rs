@@ -29,8 +29,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use symbios_canvas_cli::{Env, Output, run};
-use symbios_canvas_protocol::{Answer, Code, PROTOCOL_VERSION, describe, lock_holder, lock_path};
+use symbios_canvas_cli::{Env, Output, client, run};
+use symbios_canvas_protocol::{
+    Answer, Call, Code, Id, PROTOCOL_VERSION, Request, describe, lock_holder, lock_path,
+};
 
 /// The app this package builds.
 const APP: &str = env!("CARGO_BIN_EXE_symbios-canvas");
@@ -177,6 +179,23 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+/// The values of session `s1`'s board `board` after the stand-in's steps `input` ran on it: sent as a test sends
+/// them, with the command line's client, as no command of the command line sends a `stand_in`.
+fn stand_in(place: &Place, board: &str, input: Value) -> Value {
+    let call = Call::new(
+        Some(Id::new("s1").unwrap()),
+        Request::StandIn {
+            board: Id::new(board).unwrap(),
+            input: serde_json::from_value(input).unwrap(),
+            size: None,
+        },
+    );
+    match client::call(&place.socket(), &call).unwrap().answer {
+        Answer::Done(result) => result["state"].clone(),
+        Answer::Failed(failure) => panic!("failed: {failure:?}"),
+    }
+}
+
 #[test]
 fn start_status_restart_and_stop_drive_the_real_canvas() {
     let place = Place::new("life");
@@ -216,7 +235,8 @@ fn start_status_restart_and_stop_drive_the_real_canvas() {
     let described = result(&kinds);
     assert_eq!(described["described_by"], "canvas", "{described}");
     assert_eq!(described["build"], describe::BUILD);
-    assert_eq!(described["requests"], json!(describe::answered()));
+    // A canvas started for tests answers the stand-in as well, which a canvas with a window leaves out.
+    assert_eq!(described["requests"], json!(describe::answered_when(true)));
     assert_eq!(described["only_command_line_knows"], json!([]));
 
     let restarted = place.run(&["restart"]);
@@ -1035,6 +1055,197 @@ fn boards_survive_a_restart_at_their_last_revision_their_images_with_them_and_an
 }
 
 #[test]
+fn a_value_set_from_the_command_line_reads_back_after_a_restart_and_the_same_document_leaves_it_alone()
+ {
+    let place = Place::new("state");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    let starting = json!({"bpm": 90, "key": "Am", "looped": false});
+    let document = place.dir.join("song.json");
+    fs::write(
+        &document,
+        json!({"title": "Song", "state": starting}).to_string(),
+    )
+    .unwrap();
+    let apply = |more: &[&str]| {
+        let mut line = vec![
+            "board",
+            "apply",
+            "song",
+            "--file",
+            document.to_str().unwrap(),
+        ];
+        line.extend(more);
+        let output = s1(&line);
+        let result = result(&output);
+        (
+            result["revision"].as_u64().unwrap(),
+            result["changed"].as_bool().unwrap(),
+        )
+    };
+    let values = place.dir.join("values.json");
+    fs::write(&values, br#"{"looped": true}"#).unwrap();
+    let state = |line: &[&str]| result(&s1(line))["state"].clone();
+    let changed = |output: Output| result(&output)["changed"].as_bool().unwrap();
+
+    assert_eq!(apply(&[]), (1, true));
+    assert_eq!(state(&["state", "get", "song"]), starting);
+    assert!(changed(s1(&[
+        "state",
+        "set",
+        "song",
+        "bpm=120",
+        "key=A minor"
+    ])));
+    assert!(changed(s1(&[
+        "state",
+        "set",
+        "song",
+        "--file",
+        values.to_str().unwrap()
+    ])));
+    assert!(
+        !changed(place.run_with_input(
+            &["state", "set", "song", "--stdin", "--session", "s1"],
+            br#"{"bpm": 120}"#,
+        )),
+        "a value set to what it is changes nothing"
+    );
+    assert_eq!(
+        code(&s1(&["state", "set", "song", "bpm=fast"])),
+        Code::BadArguments,
+        "a word that does not read as its name's type is refused before it is sent"
+    );
+    assert_eq!(
+        code(&s1(&["state", "set", "song", "tempo=1"])),
+        Code::NoSuchState
+    );
+    assert_eq!(
+        result(&s1(&["board", "list"]))["boards"][0]["revision"],
+        1,
+        "values are no revision"
+    );
+
+    assert!(place.run(&["stop"]).is_ok());
+    assert!(ends(first), "the first canvas ended");
+    let second = pid(result(&place.run(&["start"])));
+    place.watch(second);
+
+    let set = json!({"bpm": 120, "key": "A minor", "looped": true});
+    assert_ne!(first, second);
+    assert_eq!(
+        state(&["state", "get", "song"]),
+        set,
+        "the values came back with the restart"
+    );
+    assert_eq!(
+        state(&["state", "get", "song", "key"]),
+        json!({"key": "A minor"})
+    );
+    assert_eq!(apply(&[]), (1, false));
+    assert_eq!(
+        state(&["state", "get", "song"]),
+        set,
+        "the same document leaves the values alone"
+    );
+    assert_eq!(
+        result(&s1(&["board", "get", "song"]))["state"],
+        starting,
+        "the board gives the starting values its document declares"
+    );
+    assert_eq!(
+        apply(&["--reset-state"]),
+        (1, false),
+        "starting again is no revision"
+    );
+    assert_eq!(state(&["state", "get", "song"]), starting);
+}
+
+#[test]
+fn each_control_the_stand_in_operates_changes_its_value_which_the_agent_reads_and_a_restart_keeps()
+{
+    let place = Place::new("controls");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let document = place.dir.join("song.json");
+    fs::write(
+        &document,
+        json!({
+            "title": "Song",
+            "items": [
+                {"id": "play", "content": {"kind": "button", "label": "Play", "value": "plays"}},
+                {"id": "loop", "content": {"kind": "toggle", "label": "Loop", "value": "looped"}},
+                {"id": "chord", "content": {"kind": "choice", "label": "Chord", "value": "chord", "options": ["C", "G", "Am"]}},
+                {"id": "level", "content": {"kind": "slider", "label": "Level", "value": "level", "min": 0, "max": 100, "step": 25}},
+                {"id": "tempo", "content": {"kind": "number", "label": "Tempo", "value": "bpm", "min": 40, "max": 400, "step": 2}},
+                {"id": "notes", "content": {"kind": "field", "label": "Notes", "value": "notes", "lines": 3}}
+            ],
+            "state": {"plays": 0, "looped": false, "chord": "C", "level": 0, "bpm": 90, "notes": ""}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state =
+        || result(&place.run(&["state", "get", "song", "--session", "s1"]))["state"].clone();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "song",
+        "--file",
+        document.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1);
+
+    // The last option of three side by side, a quarter along the slider, half the number's width to the right, and
+    // two lines typed into the field.
+    let values = stand_in(
+        &place,
+        "song",
+        json!([
+            {"click": "play"},
+            {"click": "play"},
+            {"click": "loop"},
+            {"click": "chord", "at": [0.95, 0.5]},
+            {"click": "level", "at": [0.25, 0.5]},
+            {"drag": "tempo", "from": [0.5, 0.5], "to": [1.0, 0.5]},
+            {"click": "notes"},
+            {"type": "first line"},
+            {"key": "Enter"},
+            {"type": "second"}
+        ]),
+    );
+    let read = state();
+    let revision =
+        result(&place.run(&["board", "list", "--session", "s1"]))["boards"][0]["revision"].clone();
+    assert!(place.run(&["stop"]).is_ok());
+    assert!(ends(first), "the first canvas ended");
+    let second = pid(result(&place.run(&["start"])));
+    place.watch(second);
+    let back = state();
+
+    let bpm = &values["bpm"];
+    assert!(
+        bpm.as_u64()
+            .is_some_and(|bpm| bpm > 90 && bpm <= 400 && bpm % 2 == 0),
+        "dragged to {bpm}"
+    );
+    let mut operated = json!({"plays": 2, "looped": true, "chord": "Am", "level": 25, "notes": "first line\nsecond"});
+    operated["bpm"] = bpm.clone();
+    assert_eq!(values, operated);
+    assert_eq!(read, values, "the agent reads what the controls set");
+    assert_eq!(revision, 1, "a control's change is no revision");
+    assert_ne!(first, second);
+    assert_eq!(back, values, "the values came back with the restart");
+}
+
+#[test]
 fn a_changed_caption_travels_as_one_short_patch_and_a_patch_with_problems_changes_nothing() {
     let place = Place::new("patch");
     place.watch(pid(result(&place.run(&["start"]))));
@@ -1673,6 +1884,71 @@ fn snapshots_of_a_canvas_that_renders_without_a_window_show_its_board_pixel_for_
     shows_the_two_up(&patched, &before, &after);
     // Not `assert_ne!`, which would print both pictures, a million pixels each.
     assert!(patched != board, "the caption does not show");
+
+    // Controls show their values as they stand: the box the stand-in ticked and the text it typed show in the next
+    // picture, and a picture of values that did not change shows as the one before.
+    let controls = json!({
+        "title": "Controls",
+        "items": [
+            {"id": "loop", "content": {"kind": "toggle", "label": "Loop", "value": "looped"}},
+            {"id": "level", "content": {"kind": "slider", "label": "Level", "value": "level", "min": 0, "max": 100}},
+            {"id": "notes", "content": {"kind": "field", "value": "notes", "placeholder": "Notes"}}
+        ],
+        "state": {"looped": false, "level": 20, "notes": ""}
+    });
+    fs::write(file("controls.json"), controls.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "controls",
+        "--file",
+        &path("controls.json"),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1);
+    let shot = |name: &str| {
+        let taken = place.run(&[
+            "snapshot",
+            "controls",
+            "--out",
+            &path(name),
+            "--size",
+            "320x200",
+            "--session",
+            "s1",
+        ]);
+        assert_eq!(result(&taken)["revision"], 1);
+        picture(&file(name), 320, 200)
+    };
+    let unset = shot("controls.png");
+    let again = shot("controls-again.png");
+    let values = stand_in(
+        &place,
+        "controls",
+        json!([{"click": "loop"}, {"click": "notes"}, {"type": "hello"}]),
+    );
+    assert_eq!(
+        values,
+        json!({"looped": true, "level": 20, "notes": "hello"})
+    );
+    let set = shot("controls-set.png");
+    let differ = |one: &image::RgbImage, other: &image::RgbImage| {
+        one.pixels()
+            .zip(other.pixels())
+            .filter(|(ours, theirs)| {
+                ours.0
+                    .iter()
+                    .zip(theirs.0)
+                    .any(|(ours, theirs)| ours.abs_diff(theirs) > STEPS)
+            })
+            .count()
+    };
+    let (same, changed) = (differ(&unset, &again), differ(&unset, &set));
+    assert!(
+        changed > 50 && same * 10 < changed,
+        "{same} pixels differ between two pictures of the same values, {changed} once they changed"
+    );
 
     // Every golden is checked before any drift fails the test, so that each one's numbers are said.
     let drifted: Vec<String> = [("board-640x400", &small), ("item-320x200", &alone)]

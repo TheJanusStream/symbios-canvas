@@ -19,8 +19,9 @@ use symbios_canvas_protocol::{
     ItemWritten, LayoutWritten, MAX_ANSWER_SECS, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES,
     MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES,
     MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES,
-    MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_WAIT_SECS, Node, PROTOCOL_VERSION,
-    Request, Size, SnapshotSaved, SnapshotTaken, Status, describe, read_call,
+    MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS,
+    MAX_TABLE_COLUMNS, MAX_WAIT_SECS, Node, PROTOCOL_VERSION, Request, Size, SnapshotSaved,
+    SnapshotTaken, StateRead, StateWritten, Status, describe, read_call,
 };
 
 const PAGE: &str = include_str!("../../../docs/protocol.md");
@@ -95,9 +96,12 @@ fn check_result(command: &str, result: &Value) {
         "item_put" => fits::<ItemWritten>(result),
         "item_remove" => fits::<ItemRemoved>(result),
         "layout_set" => fits::<LayoutWritten>(result),
+        "state_get" => fits::<StateRead>(result),
+        "state_set" => fits::<StateWritten>(result),
         "content_put" => fits::<ContentKept>(result),
         "content_has" => fits::<ContentLacking>(result),
         "snapshot" => fits::<SnapshotTaken>(result),
+        "stand_in" => fits::<StateRead>(result),
         "events" => {
             let events = result["events"]
                 .as_array()
@@ -118,8 +122,8 @@ fn check_result(command: &str, result: &Value) {
 }
 
 /// That a description on the page fits [`describe::Description`] and says what the crate says: all of the crate's
-/// limits, every request of the protocol in its order, and each field and kind it shows, of which the page shows a
-/// few, as the crate describes it.
+/// limits, every request of the protocol in its order, and each field, kind, change and type of a value it shows, of
+/// which the page shows a few, as the crate describes it.
 fn check_description(result: &Value) {
     fits::<describe::Description>(result);
     let shown: describe::Description = serde_json::from_value(result.clone()).unwrap();
@@ -136,11 +140,19 @@ fn check_description(result: &Value) {
         describe::layout_fields(),
         describe::kinds(),
     );
+    let (apply, changes, values) = (
+        describe::apply_fields(),
+        describe::change_fields(),
+        describe::value_types(),
+    );
     for (field, of) in shown
         .item
         .iter()
         .map(|field| (field, &item))
         .chain(shown.layout.iter().map(|field| (field, &layout)))
+        .chain(shown.apply.iter().map(|field| (field, &apply)))
+        .chain(shown.changes.iter().map(|field| (field, &changes)))
+        .chain(shown.values.iter().map(|field| (field, &values)))
     {
         assert!(
             of.contains(field),
@@ -156,6 +168,10 @@ fn check_description(result: &Value) {
     assert!(
         !shown.item.is_empty() && !shown.kinds.is_empty() && !shown.layout.is_empty(),
         "the page shows a field of an item, a kind and a field of a node"
+    );
+    assert!(
+        !shown.apply.is_empty() && !shown.changes.is_empty() && !shown.values.is_empty(),
+        "the page shows a field of an apply, a change of a patch and a type of a value"
     );
 }
 
@@ -462,8 +478,17 @@ fn the_limits_on_the_page_are_the_crates() {
         ("A layout's nodes", thousands(MAX_LAYOUT_NODES)),
         ("A layout's depth", thousands(MAX_LAYOUT_DEPTH)),
         ("A patch's changes", thousands(MAX_PATCH_CHANGES)),
+        ("A board's state", thousands(MAX_STATE_NAMES)),
         (
-            "An `item_put`, `content_put`, `board_apply` or `board_patch` line",
+            "A text value of a board's state",
+            format!("{} bytes", thousands(MAX_STATE_TEXT_BYTES)),
+        ),
+        (
+            "The text of a board's state",
+            format!("{} bytes", thousands(MAX_STATE_BYTES)),
+        ),
+        (
+            "An `item_put`, `content_put`, `board_apply`, `board_patch` or `state_set` line",
             format!("{} bytes", thousands(MAX_LINE_BYTES)),
         ),
         (

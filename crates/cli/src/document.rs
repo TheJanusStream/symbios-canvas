@@ -1,23 +1,27 @@
 //! What `canvas board apply` reads: a board's document, from a file or stdin, with the files its items name read as
-//! `canvas item put --file` reads them, each named in the call by its content's hash; and what `canvas board patch`
-//! reads: a list of changes to a board, whose puts' files are read so ([`read_patch`]).
+//! `canvas item put --file` reads them, each named in the call by its content's hash; what `canvas board patch`
+//! reads: a list of changes to a board, whose puts' files are read so ([`read_patch`]); and what `canvas state set`
+//! reads from a file or stdin: values of a board's state ([`read_values`]).
 //!
-//! A document is the JSON of a `board_apply` request without its command and board: `title`, `items` and `layout`,
-//! each of which may be left out. An item is as `item_put` carries it, and its content may give `file`, a path, in
-//! place of the kind's own field. The command line reads every item on its own, so that a problem in one leaves the
-//! rest to be checked, and checks the document as the canvas does, with the canvas's own checks
-//! ([`document_problems`]), so that it answers with every problem the document shows, each with its place, before
-//! anything goes out. What only the canvas can check, an image's pixels and a content named by its hash, the canvas
-//! checks, and answers so as well.
+//! A document is the JSON of a `board_apply` request without its command and board: `title`, `items`, `layout` and
+//! `state`, each of which may be left out. An item is as `item_put` carries it, and its content may give `file`, a
+//! path, in place of the kind's own field. The command line reads every item on its own, so that a problem in one
+//! leaves the rest to be checked, and checks the document as the canvas does, with the canvas's own checks
+//! ([`document_problems`], [`state_problems`]), so that it answers with every problem the document shows, each with its
+//! place, before anything goes out. What only the canvas can check, an image's pixels and a content named by its hash,
+//! the canvas checks, and answers so as well.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use symbios_canvas_protocol::{
     Change, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Kind, MAX_LAYOUT_NODES,
-    MAX_LINE_BYTES, MAX_PATCH_CHANGES, Node, Problem, SharedCells, check_label, check_layouts_len,
-    document_problems, table_cap_failure,
+    MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Node, Problem, SharedCells, State,
+    StateType, StateValue, check_label, check_layouts_len, check_state_change, control_problems,
+    document_problems, state_problems, table_cap_failure,
 };
 
 use crate::Env;
@@ -33,6 +37,8 @@ pub struct Document {
     pub items: Vec<Item>,
     /// The board's layout; the default, one column, when the document gives none.
     pub layout: Option<Node>,
+    /// The names of the board's state, each with its starting value; none when the document declares none.
+    pub state: State,
     /// The files the items name, each once, in the order the document first names them.
     pub files: Vec<Named>,
 }
@@ -92,7 +98,7 @@ impl Named {
     }
 }
 
-/// A document as it is written: its items, and its layout, kept as their text, each read on its own after.
+/// A document as it is written: its items, its layout and its state, kept as their text, each read on its own after.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Written<'a> {
@@ -102,6 +108,36 @@ struct Written<'a> {
     items: Vec<&'a RawValue>,
     #[serde(default, borrow)]
     layout: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    state: Option<&'a RawValue>,
+}
+
+/// A document's `state` as it is written: each name as written with its starting value's text, in the order written,
+/// a name given twice twice, so that each name and each value is read on its own.
+struct WrittenState<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for WrittenState<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for Entries<'a> {
+            type Value = WrittenState<'a>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object of names, each with its starting value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some((name, value)) = map.next_entry::<String, &'a RawValue>()? {
+                    entries.push((name, value));
+                }
+                Ok(WrittenState(entries))
+            }
+        }
+
+        deserializer.deserialize_map(Entries(std::marker::PhantomData))
+    }
 }
 
 /// What is read of an item first: its id, for its problems, and whether its content names a file. Anything else is
@@ -144,14 +180,19 @@ struct FileContent {
 }
 
 /// What every problem of a document that does not read is told to do.
-const UNREAD_HINT: &str = "write the document as JSON: {\"title\": ..., \"items\": [...], \"layout\": ...}, each item \
-                           as `item_put` carries it, whose content may give \"file\" in place of its own field; \
-                           `canvas help board apply` shows one, and `canvas kinds` lists each kind's fields";
+const UNREAD_HINT: &str = "write the document as JSON: {\"title\": ..., \"items\": [...], \"layout\": ..., \"state\": \
+                           {...}}, each item as `item_put` carries it, whose content may give \"file\" in place of its \
+                           own field; `canvas help board apply` shows one, and `canvas kinds` lists each kind's fields";
+
+/// What a document's `state` that is not an object of names is told to do.
+const STATE_HINT: &str = "write the state as an object of names, each with its starting value: a number, true or \
+                          false, or a string, such as {\"bpm\": 90, \"key\": \"Am\"}";
 
 /// What every problem of a patch that does not read is told to do.
 const PATCH_HINT: &str = "write the patch as a JSON list of changes, each an object of one key: {\"put\": <item>}, \
                           {\"remove\": \"<item>\"}, {\"set\": {\"item\": \"<item>\", \"caption\": ...}}, \
-                          {\"layout\": <node>} or {\"title\": ...}; `canvas help board patch` says more";
+                          {\"layout\": <node>}, {\"title\": ...} or {\"state\": {\"<name>\": <value>, ...}}; \
+                          `canvas help board patch` says more";
 
 /// What a layout that does not read is told to do.
 const LAYOUT_HINT: &str = "write each node as an object with one of `row`, `column` or `item`, and a `weight` if it \
@@ -189,6 +230,8 @@ struct ChangeGlance<'a> {
     layout: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "given")]
     title: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "given")]
+    state: Option<&'a RawValue>,
 }
 
 /// A key's text, kept when it is `null` as well, which would read as no key at all.
@@ -254,6 +297,8 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
         .map(|raw| (*raw, serde_json::from_str(raw.get()).ok()))
         .collect();
     let mut items = Vec::with_capacity(glanced.len());
+    // Where each item that read is among the document's items, for the checks of its controls.
+    let mut read_at = Vec::with_capacity(glanced.len());
     let mut files: Vec<Named> = Vec::new();
     let mut named = HashSet::new();
     // The tables the items carry share one budget, as the canvas reads them in the call; a table read from a file
@@ -281,11 +326,24 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
                 });
             }
             items.push(item);
+            read_at.push(index);
             None
         },
     );
     drop(tables);
     problems.extend(layout_problem);
+    let StateWritten {
+        state,
+        problems: state_problems,
+        declared,
+    } = read_state(written.state);
+    problems.extend(state_problems);
+    // The values the controls show, last, as the canvas checks them: a state that does not read says nothing of them.
+    if let Some(declared) = declared {
+        problems.extend(control_problems(read_at.into_iter().zip(&items), |name| {
+            declared.get(name.as_str()).copied()
+        }));
+    }
     if !problems.is_empty() {
         return Err(Failure::document(problems));
     }
@@ -293,8 +351,165 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
         title: written.title,
         items,
         layout,
+        state,
         files,
     })
+}
+
+/// A document's `state` as [`read_state`] reads it.
+struct StateWritten {
+    /// The names whose starting values read, each with its starting value.
+    state: State,
+    /// Every problem found.
+    problems: Vec<Problem>,
+    /// The type of each name's starting value, by the name as written, or `None` for a starting value that does not
+    /// read; nothing at all for a state that is not an object of names, which says nothing of the names it declares.
+    declared: Option<BTreeMap<String, Option<StateType>>>,
+}
+
+/// A document's `state`, as it is written, read name by name and checked as the canvas checks it
+/// ([`state_problems`]), each name and each starting value on its own, so that one with a problem leaves the rest to
+/// be checked; with every problem found, each at its place, after those the canvas's checks find a name given twice.
+/// A state that is not an object of names is one problem, at `state`.
+fn read_state(written: Option<&RawValue>) -> StateWritten {
+    let Some(written) = written else {
+        return StateWritten {
+            state: State::new(),
+            problems: Vec::new(),
+            declared: Some(BTreeMap::new()),
+        };
+    };
+    let entries = match serde_json::from_str::<WrittenState<'_>>(written.get()) {
+        Ok(WrittenState(entries)) => entries,
+        Err(error) => {
+            let failure = Failure::new(
+                Code::BadDocument,
+                format!("the state does not read: {}", without_place(&error)),
+                STATE_HINT,
+            );
+            return StateWritten {
+                state: State::new(),
+                problems: vec![Problem::new("state", None, failure)],
+                declared: None,
+            };
+        }
+    };
+    let mut read: BTreeMap<String, Result<StateValue, Failure>> = BTreeMap::new();
+    let mut twice = Vec::new();
+    for (name, raw) in entries {
+        let value = StateValue::read(&name, raw);
+        if read.contains_key(&name) {
+            if !twice.contains(&name) {
+                twice.push(name);
+            }
+            continue;
+        }
+        read.insert(name, value);
+    }
+    let mut problems = state_problems(
+        read.iter()
+            .map(|(name, value)| (name.as_str(), value.as_ref())),
+    );
+    twice.sort();
+    for name in twice {
+        let at = if Id::new(name.as_str()).is_ok() {
+            format!("state.{name}")
+        } else {
+            "state".to_owned()
+        };
+        problems.push(Problem::new(
+            at,
+            None,
+            Failure::new(
+                Code::BadDocument,
+                format!("`{name}` is declared twice in `state`"),
+                "declare each name once, with its starting value",
+            ),
+        ));
+    }
+    let declared = read
+        .iter()
+        .map(|(name, value)| (name.clone(), value.as_ref().ok().map(StateValue::type_of)))
+        .collect();
+    let state = read
+        .into_iter()
+        .filter_map(|(name, value)| Some((Id::new(name).ok()?, value.ok()?)))
+        .collect();
+    StateWritten {
+        state,
+        problems,
+        declared: Some(declared),
+    }
+}
+
+/// The values a `state set` sends, from the file at `path`, or from stdin when there is none: the JSON object
+/// `{"<name>": <value>, ...}`, each name an id given once, at most [`MAX_STATE_NAMES`] of them, and each value a
+/// number, true or false, or a string within its caps, sent as typed; or every problem found, each at its value's
+/// place, `values.bpm` ([`Failure::values`]). Whether the board declares each name, and of which type, the canvas
+/// checks. Values past the most a call carries are refused before they are read.
+pub fn read_values(path: Option<&str>, env: &Env) -> Result<State, Failure> {
+    let text = text_of(path, env, Failure::values)?;
+    let entries = match serde_json::from_str::<WrittenState<'_>>(&text) {
+        Ok(WrittenState(entries)) => entries,
+        Err(error) => {
+            return Err(Failure::values(vec![Problem::new(
+                format!("line {}, column {}", error.line(), error.column()),
+                None,
+                Failure::new(
+                    Code::BadDocument,
+                    format!("the values do not read: {}", without_place(&error)),
+                    "write the values as a JSON object of names, each with its value: a number, true or false, or \
+                     a string, such as {\"bpm\": 120, \"key\": \"Am\"}",
+                ),
+            )]));
+        }
+    };
+    if entries.len() > MAX_STATE_NAMES {
+        return Err(Failure::new(
+            Code::TooLarge,
+            format!(
+                "the values name {} names, past the {MAX_STATE_NAMES} a board's state holds",
+                entries.len()
+            ),
+            "set fewer values at once",
+        ));
+    }
+    let mut values = State::new();
+    let mut problems = Vec::new();
+    for (name, raw) in entries {
+        let id = match Id::new(name.as_str()) {
+            Ok(id) => id,
+            Err(error) => {
+                let mut failure = Failure::from(error);
+                failure.message = format!("the name `{name}` is not an id: {}", failure.message);
+                problems.push(Problem::new("values", None, failure));
+                continue;
+            }
+        };
+        let at = format!("values.{name}");
+        if values.contains_key(&id) {
+            problems.push(Problem::new(
+                at,
+                None,
+                Failure::new(
+                    Code::BadDocument,
+                    format!("`{name}` is given twice"),
+                    "give each name once, with its value",
+                ),
+            ));
+            continue;
+        }
+        match StateValue::read(&name, raw).and_then(|value| value.check(&name).map(|()| value)) {
+            Ok(value) => {
+                values.insert(id, value);
+            }
+            Err(failure) => problems.push(Problem::new(at, None, failure)),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(Failure::values(problems));
+    }
+    Ok(values)
 }
 
 /// The text of the document in the file at `path`, or on stdin when there is none: no longer than a call carries,
@@ -459,6 +674,7 @@ fn change(text: &str, env: &Env, layouts: &mut usize) -> Result<ChangeRead, (Opt
         set,
         layout,
         title,
+        state,
     } = serde_json::from_str(text).map_err(|error| (None, unread(&error)))?;
     let given: Vec<Key<'_>> = [
         put.map(Key::Put),
@@ -466,6 +682,7 @@ fn change(text: &str, env: &Env, layouts: &mut usize) -> Result<ChangeRead, (Opt
         set.map(Key::Set),
         layout.map(Key::Layout),
         title.map(Key::Title),
+        state.map(|_| Key::State),
     ]
     .into_iter()
     .flatten()
@@ -531,6 +748,15 @@ fn change(text: &str, env: &Env, layouts: &mut usize) -> Result<ChangeRead, (Opt
             check_label("title", &title).map_err(|failure| (None, failure))?;
             Ok((Change::Title(title), None))
         }
+        // Read as the canvas reads it, which refuses a name given twice.
+        Key::State => {
+            let change: Change =
+                serde_json::from_str(text).map_err(|error| (None, unread(&error)))?;
+            if let Change::State(names) = &change {
+                check_state_change(names).map_err(|failure| (None, failure))?;
+            }
+            Ok((change, None))
+        }
     }
 }
 
@@ -542,6 +768,8 @@ enum Key<'a> {
     Set(&'a RawValue),
     Layout(&'a RawValue),
     Title(&'a RawValue),
+    /// Read with the whole change, as the canvas reads it.
+    State,
 }
 
 impl Key<'_> {
@@ -553,6 +781,7 @@ impl Key<'_> {
             Self::Set(_) => "set",
             Self::Layout(_) => "layout",
             Self::Title(_) => "title",
+            Self::State => "state",
         }
     }
 }
@@ -1034,10 +1263,157 @@ mod tests {
                 title: None,
                 items: vec![],
                 layout: None,
+                state: State::new(),
                 files: vec![]
             }
         );
         assert_eq!(table.problems[0].code, Code::TooLarge);
+    }
+
+    #[test]
+    fn a_documents_state_reads_with_its_starting_values_as_typed() {
+        let dir = TestDir::new("document-state");
+
+        let document = read_in(
+            &dir,
+            r#"{"title": "Song", "state": {"key": "Am", "bpm": 90, "swing": 0.5, "playing": false}}"#,
+        )
+        .unwrap();
+
+        let id = |name: &str| Id::new(name).unwrap();
+        assert_eq!(
+            document.state,
+            State::from([
+                (id("bpm"), StateValue::Number(90.0)),
+                (id("key"), StateValue::Text("Am".into())),
+                (id("playing"), StateValue::Bool(false)),
+                (id("swing"), StateValue::Number(0.5)),
+            ])
+        );
+        assert_eq!(
+            serde_json::to_value(&document.state).unwrap(),
+            serde_json::json!({"bpm": 90, "key": "Am", "playing": false, "swing": 0.5}),
+            "a whole number travels as it was written"
+        );
+        assert!(read_in(&dir, "{}").unwrap().state.is_empty());
+    }
+
+    #[test]
+    fn every_problem_of_a_documents_state_is_found_each_at_its_place_after_the_rest() {
+        let dir = TestDir::new("document-state-problems");
+        let long = "w".repeat(symbios_canvas_protocol::MAX_STATE_TEXT_BYTES + 1);
+
+        let failure = read_in(
+            &dir,
+            &format!(
+                r#"{{"state": {{"bpm": 90, "a b": 1, "key": "{long}", "mode": null, "list": [1], "map": {{}},
+                    "bpm": 120}}, "items": [{{"id": "a", "content": {{"kind": "text", "text": ""}}}},
+                    {{"id": "a", "content": {{"kind": "text", "text": ""}}}}]}}"#
+            ),
+        )
+        .unwrap_err();
+        let not_an_object = read_in(&dir, r#"{"state": [["bpm", 90]]}"#).unwrap_err();
+        let strings = read_in(&dir, r#"{"state": "bpm=90"}"#).unwrap_err();
+        let names: Vec<String> = (0..=symbios_canvas_protocol::MAX_STATE_NAMES)
+            .map(|n| format!(r#""n{n}": {n}"#))
+            .collect();
+        let too_many =
+            read_in(&dir, &format!(r#"{{"state": {{{}}}}}"#, names.join(", "))).unwrap_err();
+
+        assert_eq!(failure.code, Code::BadDocument);
+        assert_eq!(
+            places(&failure),
+            [
+                ("items[1]", Some("a"), Code::BadDocument),
+                ("state", None, Code::BadId),
+                ("state.key", None, Code::TooLarge),
+                ("state.list", None, Code::BadDocument),
+                ("state.map", None, Code::BadDocument),
+                ("state.mode", None, Code::BadDocument),
+                ("state.bpm", None, Code::BadDocument),
+            ]
+        );
+        assert!(
+            failure.problems[1].message.contains("`a b`"),
+            "{}",
+            failure.problems[1].message
+        );
+        assert!(
+            failure.problems[5].message.starts_with("`mode` is null"),
+            "{}",
+            failure.problems[5].message
+        );
+        assert_eq!(
+            failure.problems[6].message,
+            "`bpm` is declared twice in `state`"
+        );
+        for refused in [&not_an_object, &strings] {
+            assert_eq!(places(refused), [("state", None, Code::BadDocument)]);
+        }
+        // A state of null is none, as the canvas reads it.
+        assert!(
+            read_in(&dir, r#"{"state": null}"#)
+                .unwrap()
+                .state
+                .is_empty()
+        );
+        assert_eq!(places(&too_many), [("state", None, Code::TooLarge)]);
+    }
+
+    #[test]
+    fn a_documents_controls_show_values_its_state_declares_each_at_its_place_after_the_rest() {
+        let dir = TestDir::new("document-controls");
+
+        let failure = read_in(
+            &dir,
+            r#"{"state": {"bpm": 90, "on": "yes", "mode": null}, "items": [
+                {"id": "tempo", "content": {"kind": "slider", "value": "bpm", "min": 40, "max": 200}},
+                {"id": "loop", "content": {"kind": "toggle", "value": "on"}},
+                {"id": "go", "content": {"kind": "button", "label": "Go", "value": "presses"}},
+                {"id": "pick", "content": {"kind": "choice", "value": "mode", "options": ["a", "b"]}},
+                {"id": "bad", "content": {"kind": "slider", "value": "nothing", "min": 1, "max": 0}},
+                {"id": "key", "content": {"kind": "choice", "value": "bpm", "options": ["C", "D"]}}
+            ]}"#,
+        )
+        .unwrap_err();
+        let unread = read_in(
+            &dir,
+            r#"{"state": [1], "items": [{"id": "go", "content": {"kind": "button", "label": "Go", "value": "n"}}]}"#,
+        )
+        .unwrap_err();
+        let read = read_in(
+            &dir,
+            r#"{"state": {"n": 0}, "items": [{"id": "go", "content": {"kind": "button", "label": "Go", "value": "n"}}]}"#,
+        )
+        .unwrap();
+
+        // A control with a problem of its own, and one that shows a value whose starting value does not read, are
+        // not checked against the state.
+        assert_eq!(
+            places(&failure),
+            [
+                ("items[4]", Some("bad"), Code::BadContent),
+                ("state.mode", None, Code::BadDocument),
+                ("items[1].content.value", Some("loop"), Code::BadDocument),
+                ("items[2].content.value", Some("go"), Code::NoSuchState),
+                ("items[5].content.value", Some("key"), Code::BadDocument),
+            ]
+        );
+        assert_eq!(
+            failure.problems[2].message,
+            "the toggle control shows `on`, which is text, and a toggle control shows true or false"
+        );
+        assert!(
+            failure.problems[4]
+                .message
+                .ends_with("this choice shows text, as its options are"),
+            "{}",
+            failure.problems[4].message
+        );
+        // A state that does not read says nothing of the names it declares.
+        assert_eq!(places(&unread), [("state", None, Code::BadDocument)]);
+        assert!(matches!(read.items[0].content, Content::Control(_)));
+        assert!(read.files.is_empty());
     }
 
     /// The patch `json`, in a file of its own in `dir`, read.
@@ -1227,13 +1603,55 @@ mod tests {
         );
         assert_eq!(
             failure.problems[10].message,
-            "a change is an object of one key, one of put, remove, set, layout, title, and this one has `remove` \
+            "a change is an object of one key, one of put, remove, set, layout, title, state, and this one has `remove` \
              and `title`"
         );
         assert!(
             failure.problems[11].message.ends_with("this one has none"),
             "{}",
             failure.problems[11].message
+        );
+    }
+
+    #[test]
+    fn a_patchs_state_change_reads_as_the_canvas_reads_it_and_names_a_value() {
+        let dir = TestDir::new("patch-state");
+
+        let patch = patch_in(&dir, r#"[{"state": {"bpm": 120, "swing": null}}]"#).unwrap();
+        let failure = patch_in(
+            &dir,
+            &format!(
+                r#"[{{"state": {{}}}}, {{"state": {{"bpm": 90, "bpm": 120}}}}, {{"state": {{"bpm": [90]}}}},
+                    {{"state": {{"key": "{}"}}}}, {{"state": {{"a b": 1}}}}]"#,
+                "w".repeat(symbios_canvas_protocol::MAX_STATE_TEXT_BYTES + 1)
+            ),
+        )
+        .unwrap_err();
+
+        let id = |name: &str| Id::new(name).unwrap();
+        assert_eq!(
+            patch.changes,
+            [Change::State(BTreeMap::from([
+                (id("bpm"), Some(StateValue::Number(120.0))),
+                (id("swing"), None),
+            ]))]
+        );
+        assert_eq!(
+            places(&failure),
+            [
+                ("changes[0]", None, Code::BadDocument),
+                ("changes[1]", None, Code::BadDocument),
+                ("changes[2]", None, Code::BadDocument),
+                ("changes[3]", None, Code::TooLarge),
+                ("changes[4]", None, Code::BadDocument),
+            ]
+        );
+        assert!(
+            failure.problems[1]
+                .message
+                .contains("the name `bpm` is given twice"),
+            "{}",
+            failure.problems[1].message
         );
     }
 

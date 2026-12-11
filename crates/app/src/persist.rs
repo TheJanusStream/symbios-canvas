@@ -1,19 +1,24 @@
 //! The boards on disk: every revision of every board, so that the boards survive a restart and `board get
-//! --revision N` reads an older one back.
+//! --revision N` reads an older one back, and the values of each board's state.
 //!
 //! Each board has a directory, `<session>/<board>/` under the boards' directory, and each of its revisions a file
 //! there, `<revision>.json`, which holds the whole board as it was ([`Saved`]): its items describe their contents,
-//! which the store keeps, so a revision is small. Ids name the directories, which is why an id leaves no room for a
-//! path; the file system must tell case apart, as ids do, or two boards whose ids differ only in case would share a
-//! directory. Everything is private to its owner, and a file is written beside its place and moved there, so that a
-//! canvas that stops while it writes leaves no half revision under a number.
+//! which the store keeps, so a revision is small. The values of the board's state are no revision: they are one file
+//! beside the revisions, `state.json`, written in place of the one before whenever they change ([`Disk::save_values`]),
+//! and read back for the names the latest revision declares ([`Disk::load_values`]); values that change with a revision
+//! are written beside their place before it, and moved there once it is kept ([`Disk::prepare_values`]). Ids name the
+//! directories, which is why an id leaves no room for a path; the file system must tell case apart, as ids do, or two
+//! boards whose ids differ only in case would share a directory. Everything is private to its owner, and a file is
+//! written beside its place and moved there, so that a canvas that stops while it writes leaves no half revision under
+//! a number.
 //!
 //! A revision is not synced to the disk on its own, so that making one costs a frame next to nothing: a power cut
 //! can take the last seconds of changes with it, but never a content that a kept revision names, as the store syncs
 //! each content before a revision names it. Nothing the canvas cannot read is written over or deleted unasked: a
-//! board goes on after revisions that do not read rather than over them ([`Disk::load`]), and the directory left by
-//! a board of the same id is set aside when a board is made anew ([`Disk::set_aside`]). Only `board remove` deletes
-//! a board.
+//! board goes on after revisions that do not read rather than over them ([`Disk::load`]), values that do not read are
+//! set aside in the board's directory ([`Disk::load_values`]), and the directory left by a board of the same id is
+//! set aside when a board is made anew ([`Disk::set_aside`]). Only `board remove` deletes a board, its values with
+//! it.
 //!
 //! One canvas keeps its boards in a directory at a time: it holds the lock beside it ([`Disk::open`]).
 
@@ -29,7 +34,7 @@ use std::{process, thread};
 
 use bevy::log::warn;
 use serde::{Deserialize, Serialize};
-use symbios_canvas_protocol::{HeldItem, Id, Node, lock_holder};
+use symbios_canvas_protocol::{HeldItem, Id, Node, State, lock_holder};
 
 /// How the name of a file that is still being written begins. Any found as the boards load is one that a canvas
 /// which stopped while it wrote left behind, and it is removed.
@@ -41,8 +46,13 @@ const WRITING: &str = "writing-";
 const REMOVING: &str = ".removing-";
 
 /// How the name of a board's directory that was set aside begins: one left by a board of the same id, kept for the
-/// person to look into, as its revisions did not read.
+/// person to look into, as its revisions did not read. A board's values that did not read are set aside in its
+/// directory under a name that begins so too, which no revision's name does.
 const SET_ASIDE: &str = ".unread-";
+
+/// The name of the file that holds the values of a board's state, in the board's directory. No revision's name is
+/// it, as a revision's is a number.
+const VALUES: &str = "state.json";
 
 /// The highest revision number the canvas reads. A file numbered past it was not written by a canvas, and is left
 /// alone; up to it, a number stays exact as a JSON number in any client.
@@ -50,6 +60,9 @@ const LAST_REVISION: u64 = 1 << 53;
 
 /// Tells apart the directories one canvas moves aside.
 static MOVED_ASIDE: AtomicU64 = AtomicU64::new(0);
+
+/// Tells apart the files of values one canvas writes, beside their place, before each is moved there.
+static VALUES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// How often the lock is tried while another canvas holds it.
 const LOCK_POLL: Duration = Duration::from_millis(50);
@@ -73,6 +86,27 @@ pub struct Saved {
     pub layout: Option<Node>,
     /// Its items, in the order they were put.
     pub items: Vec<HeldItem>,
+    /// The names of its state its document declares, each with its starting value; the values themselves are not
+    /// a revision's ([`Disk::save_values`]).
+    #[serde(default, skip_serializing_if = "State::is_empty")]
+    pub state: State,
+}
+
+/// The values of a board's state, as its file of values holds them, with whose they are.
+#[derive(Serialize)]
+struct ValuesOut<'a> {
+    session: &'a Id,
+    board: &'a Id,
+    values: &'a State,
+}
+
+/// A board's file of values as it is read back.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValuesIn {
+    session: Id,
+    board: Id,
+    values: State,
 }
 
 /// The boards' directory, and the lock that makes this canvas the only one that keeps boards there.
@@ -241,6 +275,93 @@ impl Disk {
         Ok(Some(saved))
     }
 
+    /// Writes the values of a board's state in place of those written before, beside its revisions: as a revision
+    /// is, written beside its place and moved there, private to its owner and not synced on its own.
+    pub fn save_values(&self, session: &Id, board: &Id, values: &State) -> io::Result<()> {
+        self.prepare_values(session, board, values)?.commit()
+    }
+
+    /// Writes the values of a board's state beside their place, and moves them there only when the values written
+    /// are committed ([`Prepared::commit`]), so that what else must be kept with them, a revision, can be kept in
+    /// between: values written so and never committed are removed ([`Prepared`]'s drop), and the values in place
+    /// stay as they were.
+    pub fn prepare_values(&self, session: &Id, board: &Id, values: &State) -> io::Result<Prepared> {
+        let dir = self.board_dir(session, board);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let json = serde_json::to_vec(&ValuesOut {
+            session,
+            board,
+            values,
+        })
+        .map_err(io::Error::other)?;
+        let writing = dir.join(format!(
+            "{WRITING}{}-state-{}",
+            process::id(),
+            VALUES_WRITTEN.fetch_add(1, Ordering::Relaxed)
+        ));
+        let prepared = Prepared {
+            writing,
+            place: dir.join(VALUES),
+            moved: false,
+        };
+        write_new(&prepared.writing, &json)?;
+        Ok(prepared)
+    }
+
+    /// The values of a board's state that the disk keeps, or `None` when it keeps none, as for a board that has
+    /// never had one set. They are read as they were written: which of them the board keeps, its latest revision
+    /// says. A file of values that does not read, such as one a later build wrote, is set aside under a name of its
+    /// own in the board's directory, which no load reads, and the log says so: the board's state starts from its
+    /// starting values, and nothing that was there is written over. One that cannot be set aside fails the load.
+    pub fn load_values(&self, session: &Id, board: &Id) -> Result<Option<State>, String> {
+        let dir = self.board_dir(session, board);
+        let path = dir.join(VALUES);
+        let read = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<ValuesIn>(&bytes)
+                .map_err(|error| error.to_string())
+                .and_then(|saved| {
+                    if saved.session == *session && saved.board == *board {
+                        Ok(saved.values)
+                    } else {
+                        Err(format!(
+                            "it holds the values of {}/{}",
+                            saved.session, saved.board
+                        ))
+                    }
+                }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
+        let error = match read {
+            Ok(values) => return Ok(Some(values)),
+            Err(error) => error,
+        };
+        let since = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let aside = dir.join(format!(
+            "{SET_ASIDE}state-{since}-{}.json",
+            MOVED_ASIDE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::rename(&path, &aside).map_err(|set_aside| {
+            format!(
+                "board {session}/{board}: its values at {} do not read ({error}), and could not be set aside, so as \
+                 not to be written over: {set_aside}",
+                path.display()
+            )
+        })?;
+        warn!(
+            "board {session}/{board}: its values do not read, and start from the starting values its document \
+             declares; what was there is kept at {}: {error}",
+            aside.display()
+        );
+        Ok(None)
+    }
+
     /// Removes a board and every revision of it. Its directory is first moved aside under a name that is no id, in
     /// one step, so that the board is gone whatever happens next, and then deleted; anything left of it is deleted
     /// as the boards next load.
@@ -284,6 +405,33 @@ impl Disk {
 
     fn board_dir(&self, session: &Id, board: &Id) -> PathBuf {
         self.dir.join(session.as_str()).join(board.as_str())
+    }
+}
+
+/// Values of a board's state written beside their place ([`Disk::prepare_values`]), to be moved there. Dropped
+/// without that, they are removed, best effort: one left is removed as the boards next load.
+#[derive(Debug)]
+pub struct Prepared {
+    writing: PathBuf,
+    place: PathBuf,
+    moved: bool,
+}
+
+impl Prepared {
+    /// Moves the values into their place, in one step, in place of those written before.
+    pub fn commit(mut self) -> io::Result<()> {
+        fs::rename(&self.writing, &self.place)?;
+        self.moved = true;
+        Ok(())
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if !self.moved {
+            // INTENTIONAL: best effort; one left is removed at the next start.
+            let _ = fs::remove_file(&self.writing);
+        }
     }
 }
 
@@ -332,6 +480,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::control::tests::TestDir;
     use symbios_canvas_protocol::HeldContent;
@@ -357,11 +507,157 @@ mod tests {
                     size: 8,
                 },
             }],
+            state: State::new(),
         }
     }
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_boards_values_are_one_file_beside_its_revisions_which_no_load_takes_for_one() {
+        use symbios_canvas_protocol::StateValue;
+
+        let dir = TestDir::new("persist-values");
+        let boards = dir.join("boards");
+        let declared = State::from([
+            (id("bpm"), StateValue::Number(90.0)),
+            (id("key"), StateValue::Text("Am".into())),
+        ]);
+        let values = State::from([
+            (id("bpm"), StateValue::Number(120.0)),
+            (id("key"), StateValue::Text("C".into())),
+        ]);
+        {
+            let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+            assert_eq!(disk.load_values(&id("s1"), &id("plan")).unwrap(), None);
+            disk.save(&Saved {
+                state: declared.clone(),
+                ..saved("s1", "plan", 1, 1)
+            })
+            .unwrap();
+            disk.save_values(&id("s1"), &id("plan"), &State::new())
+                .unwrap();
+            disk.save_values(&id("s1"), &id("plan"), &values).unwrap();
+        }
+
+        let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+        let loaded = disk.load().unwrap();
+
+        assert_eq!(loaded.len(), 1, "state.json is no revision");
+        assert_eq!(loaded[0].revision, 1);
+        assert_eq!(
+            loaded[0].state, declared,
+            "a revision keeps the starting values"
+        );
+        assert_eq!(
+            disk.load_values(&id("s1"), &id("plan")).unwrap(),
+            Some(values),
+            "the values written last"
+        );
+        let plan = boards.join("s1").join("plan");
+        assert_eq!(mode(&plan.join(VALUES)), 0o600);
+        let names: BTreeSet<String> = fs::read_dir(&plan)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["1.json".to_owned(), VALUES.to_owned()]),
+            "nothing is left beside them"
+        );
+        // A board whose document declares no state writes none into its revisions.
+        let plain = serde_json::to_value(saved("s1", "plan", 1, 1)).unwrap();
+        assert_eq!(plain.get("state"), None);
+    }
+
+    #[test]
+    fn values_written_beside_their_place_replace_those_there_only_when_committed() {
+        use symbios_canvas_protocol::StateValue;
+
+        let dir = TestDir::new("persist-values-prepared");
+        let boards = dir.join("boards");
+        let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+        let (s1, plan) = (id("s1"), id("plan"));
+        let values = |bpm: f64| State::from([(id("bpm"), StateValue::Number(bpm))]);
+        disk.save_values(&s1, &plan, &values(90.0)).unwrap();
+        let board_dir = boards.join("s1").join("plan");
+        let names = || -> BTreeSet<String> {
+            fs::read_dir(&board_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let dropped = disk.prepare_values(&s1, &plan, &values(120.0)).unwrap();
+        let beside = names().len();
+        drop(dropped);
+        let after_drop = disk.load_values(&s1, &plan).unwrap();
+        disk.prepare_values(&s1, &plan, &values(140.0))
+            .unwrap()
+            .commit()
+            .unwrap();
+
+        assert_eq!(beside, 2, "written beside the values in place");
+        assert_eq!(
+            after_drop,
+            Some(values(90.0)),
+            "dropped, the values in place stay"
+        );
+        assert_eq!(disk.load_values(&s1, &plan).unwrap(), Some(values(140.0)));
+        assert_eq!(
+            names(),
+            BTreeSet::from([VALUES.to_owned()]),
+            "nothing is left beside them"
+        );
+    }
+
+    #[test]
+    fn values_that_do_not_read_are_set_aside_in_the_boards_directory_and_never_written_over() {
+        let dir = TestDir::new("persist-values-broken");
+        let boards = dir.join("boards");
+        let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+        disk.save(&saved("s1", "plan", 1, 1)).unwrap();
+        disk.save(&saved("s1", "song", 2, 1)).unwrap();
+        let plan = boards.join("s1").join("plan");
+        let song = boards.join("s1").join("song");
+        fs::write(plan.join(VALUES), b"{\"cut sh").unwrap();
+        // Values of another board, as a file moved by hand would hold them.
+        disk.save_values(&id("s1"), &id("plan"), &State::new())
+            .unwrap();
+        fs::copy(plan.join(VALUES), song.join(VALUES)).unwrap();
+        fs::write(plan.join(VALUES), b"{\"cut sh").unwrap();
+
+        let plan_read = disk.load_values(&id("s1"), &id("plan")).unwrap();
+        let song_read = disk.load_values(&id("s1"), &id("song")).unwrap();
+
+        assert_eq!((plan_read, song_read), (None, None));
+        for (board, kept) in [(&plan, &b"{\"cut sh"[..]), (&song, &b""[..])] {
+            assert!(!board.join(VALUES).exists());
+            let aside: Vec<PathBuf> = fs::read_dir(board)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(&format!("{SET_ASIDE}state-"))
+                })
+                .collect();
+            assert_eq!(aside.len(), 1, "{}", board.display());
+            if !kept.is_empty() {
+                assert_eq!(fs::read(&aside[0]).unwrap(), kept, "as it was");
+            }
+        }
+        // The board loads as it did, at its revision, and values written from now on are a file of their own.
+        assert_eq!(disk.load().unwrap().len(), 2);
+        disk.save_values(&id("s1"), &id("plan"), &State::new())
+            .unwrap();
+        assert_eq!(
+            disk.load_values(&id("s1"), &id("plan")).unwrap(),
+            Some(State::new())
+        );
     }
 
     #[test]

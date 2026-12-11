@@ -17,8 +17,10 @@ keeps its own copy of each content, so a board does not miss a source file you d
 `board apply`, `board patch` and `show` send only the files the canvas lacks, and `content put` keeps one by itself,
 which `item put --hash` then names on any board. Every change is a revision on disk: boards survive a restart at
 their latest revision, and `board get <id> --revision N` reads an older one back. `canvas snapshot` draws a board,
-or one item of it, as the window shows it, to a PNG you can read, also while the window is minimized.
-The person's side arrives with M2 ([../plan.md](../plan.md), "Milestones"); until then `canvas` refuses its
+or one item of it, as the window shows it, to a PNG you can read, also while the window is minimized. A board holds
+named values, its state, which its document declares: `state get` reads them and `state set` sets them, and the
+person changes them with its controls, items they operate: a button, a toggle, a choice, a slider, a number and a
+text field. The person's side arrives with M2 ([../plan.md](../plan.md), "Milestones"); until then `canvas` refuses its
 commands as `unknown_command`. This page grows with every milestone and says what works.
 
 | Topic | Read it before |
@@ -96,6 +98,23 @@ commands as `unknown_command`. This page grows with every milestone and says wha
    changes are made in their order, together or not at all, as one revision, and problems are answered as a
    document's are, each at its change (`changes[1]`). Write the change into the document too: the next
    `board apply` makes the board what the document says.
+
+   A board can hold named values, its state: each a number, `true` or `false`, or text. The document declares each
+   name with its starting value, such as `"state": {"bpm": 90, "key": "A minor"}`, and the name keeps that type.
+   `canvas state set plan bpm=120 "key=C major"` sets values, each word read as its name's type, and
+   `canvas state get plan` reads them back; `--file` or `--stdin` takes the values as one JSON object in place of
+   words. Values are no revision, and they survive a restart. Applying the document again keeps each value whose
+   name it still declares with the same type, and `board apply --reset-state` starts every value again; a patch's
+   `state` change declares names, or with `null` takes one away ([../protocol.md](../protocol.md), "State").
+
+   Controls let the person change those values without you: an item of a document or a patch can be a `button`, a
+   `toggle`, a `choice`, a `slider`, a `number` or a text `field`, each naming with `value` a name the document's
+   `state` declares, of the control's type, such as
+   `{"id": "tempo", "content": {"kind": "slider", "label": "Tempo", "value": "bpm", "min": 40, "max": 200}}`.
+   The person's change shows at once, makes no revision and survives a restart; read what they set with
+   `canvas state get plan`. A button adds 1 to its number at each press, so a count that went up is a press. A
+   control travels in the document, never in a file: `item put` takes none. `canvas kinds` lists each control's
+   fields ([../protocol.md](../protocol.md), "Items").
 2. What each kind shows, what it is read from, its fields and its limits: `canvas kinds`. It asks the running
    canvas, and lists under `only_command_line_knows` what your command line has that the canvas lacks. One item at
    a time works too: `canvas item put plan intro --kind markdown --file intro.md` puts or replaces one, and

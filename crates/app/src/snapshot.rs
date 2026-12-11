@@ -13,10 +13,10 @@
 //! window's theme; at the window's own size when the call names none. It works while the window is covered or
 //! minimized: the app still runs its frames when woken (canvas #8), and a picture keeps it woken until it is done.
 //!
-//! What a picture draws follows from the [`Page`] it is given, not from the live board, so that a page can later
-//! carry a state and clock positions too (canvas #51). Pictures are taken one at a time, in the order they were
-//! asked for; one that cannot be read back within [`SNAPSHOT_WITHIN`] of being asked for is refused, as its call
-//! stops waiting soon after.
+//! What a picture draws follows from the [`Page`] it is given, not from the live board: the values its controls show
+//! as they stood, and later clock positions too (canvas #51). A picture takes no input. Pictures are taken one at a
+//! time, in the order they were asked for; one that cannot be read back within [`SNAPSHOT_WITHIN`] of being asked
+//! for is refused, as its call stops waiting soon after.
 //!
 //! A canvas without a renderer (`CANVAS_HEADLESS=1`, for tests) draws nothing, and refuses every snapshot ([`ask`]).
 //! One rendering without a window (`CANVAS_HEADLESS=render`, for tests that look at pixels) takes them as the canvas
@@ -41,11 +41,12 @@ use bevy_egui::{EguiContext, EguiManagedTextures, EguiSchedule, PrimaryEguiConte
 use image::{ExtendedColorType, ImageEncoder};
 use symbios_canvas_protocol::{
     Answer, Bytes, Call, Code, Failure, HeldItem, Id, MAX_CONTENT_BYTES, Node, Request, Size,
-    SnapshotTaken,
+    SnapshotTaken, State,
 };
 
 use crate::boards::{Boards, no_such_board};
 use crate::control::Waker;
+use crate::controls::Controls;
 use crate::shown::{Loader, Shown};
 use crate::store::Store;
 use crate::{tabs, ui};
@@ -100,6 +101,8 @@ pub struct Page {
     pub board: Id,
     /// The board's revision.
     pub revision: u64,
+    /// The values of the board's state, which its controls show as they stood.
+    pub values: State,
     /// The whole board, or one item of it.
     pub shows: Shows,
 }
@@ -277,6 +280,7 @@ fn asked(world: &mut World, call: &Call) -> Result<(Page, Size, Look), Failure> 
         session: session.clone(),
         board: board.clone(),
         revision: found.revision,
+        values: found.values.clone(),
         shows,
     };
     let look = Look::of_window(world);
@@ -498,11 +502,16 @@ fn draw(
             },
             &mut taking.shown,
             &taking.loader,
+            &mut Controls::still(&page.values),
         ),
         Shows::Item(item) => {
-            taking
-                .shown
-                .draw(ui, std::slice::from_ref(item), None, &taking.loader);
+            taking.shown.draw(
+                ui,
+                std::slice::from_ref(item),
+                None,
+                &taking.loader,
+                &mut Controls::still(&page.values),
+            );
         }
     });
     let ready = !taking.shown.waiting();
@@ -821,9 +830,12 @@ mod tests {
             .apply(
                 &id("s1"),
                 &id("plan"),
-                "The plan",
-                vec![held("text", "a text"), held("note", "a note")],
-                None,
+                crate::boards::document(
+                    "The plan",
+                    vec![held("text", "a text"), held("note", "a note")],
+                    None,
+                ),
+                false,
             )
             .unwrap();
         world.insert_resource(boards);

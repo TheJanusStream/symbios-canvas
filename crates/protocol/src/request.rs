@@ -1,5 +1,6 @@
 //! Requests: what a client asks of the canvas, and the line that carries it.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -10,7 +11,8 @@ use serde_json::value::RawValue;
 
 use crate::{
     Bytes, Change, Code, ContentHash, Failure, Id, Item, ItemSet, MAX_ANSWER_SECS, MAX_LINE_BYTES,
-    MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Node, PROTOCOL_VERSION,
+    MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Node, PROTOCOL_VERSION, State,
+    StateValue, Step,
 };
 
 /// One request with what surrounds it: the line a client writes to the socket.
@@ -78,11 +80,11 @@ pub enum Request {
         /// The title on the board's tab.
         title: String,
     },
-    /// Make the session's board what a document says, in one call: its title, its items in their order, and its
-    /// layout: [`BoardApplied`](crate::BoardApplied). The board is made when the session has none of that id, and
-    /// the items the document does not name are removed, so that the document is the board. A document that
-    /// changes nothing makes no revision, and one with problems changes nothing: it is refused with
-    /// [`Code::BadDocument`], which lists every problem found, each with its place.
+    /// Make the session's board what a document says, in one call: its title, its items in their order, its layout,
+    /// and the names of its state with their starting values: [`BoardApplied`](crate::BoardApplied). The board is
+    /// made when the session has none of that id, and the items the document does not name are removed, so that the
+    /// document is the board. A document that changes nothing makes no revision, and one with problems changes
+    /// nothing: it is refused with [`Code::BadDocument`], which lists every problem found, each with its place.
     BoardApply {
         /// The board.
         board: Id,
@@ -95,10 +97,25 @@ pub enum Request {
         /// The board's layout; the default, one column, when not given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layout: Option<Node>,
+        /// The names of the board's state, each with its starting value, whose type the name keeps; none when not
+        /// given, or `null`. A name the board holds a value of the same type for keeps that value, unless `reset_state`
+        /// says to start again; any other starts from its starting value, and a name the document does not declare is
+        /// taken away with its value. At most [`MAX_STATE_NAMES`](crate::MAX_STATE_NAMES) names.
+        #[serde(
+            default,
+            skip_serializing_if = "State::is_empty",
+            deserialize_with = "crate::state::names_or_none"
+        )]
+        state: State,
         /// Whether the board's tab comes to the front inside the canvas once the call is done, as `board_show`
         /// brings it.
         #[serde(default, skip_serializing_if = "is_false")]
         show: bool,
+        /// Whether every value of the board's state starts again from its starting value, rather than keep the value
+        /// it has. It changes no revision of its own: a document the board has already, applied with it, starts the
+        /// values again and makes no revision.
+        #[serde(default, skip_serializing_if = "is_false")]
+        reset_state: bool,
     },
     /// Change the session's board by a list of small changes, in one call: [`BoardPatched`](crate::BoardPatched).
     /// Each [`Change`] meets the board as the changes before it left it, and they apply together or not at all, as
@@ -167,6 +184,33 @@ pub enum Request {
         #[serde(default)]
         layout: Option<Node>,
     },
+    /// The values of a board's state now, every one or those named: [`StateRead`](crate::StateRead). A name the
+    /// board's document does not declare is [`Code::NoSuchState`], whose message names every such name asked for.
+    StateGet {
+        /// The board.
+        board: Id,
+        /// The names to read; every name the board declares when none is given. At most
+        /// [`MAX_STATE_NAMES`](crate::MAX_STATE_NAMES), as a board declares no more: reading stops past them, with
+        /// [`Code::TooLarge`].
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "crate::state::asked_names"
+        )]
+        names: Vec<Id>,
+    },
+    /// Set values of a board's state, together or not at all: [`StateWritten`](crate::StateWritten). Each name must be
+    /// one the board's latest document declares, and each value of the type of its starting value and within its
+    /// caps; a call with a problem changes nothing, and is refused with [`Code::BadDocument`], which lists every
+    /// problem found, each at its value's place, such as `values.bpm`. Values are not revisions: the board's revision
+    /// stays as it is, and its tab is not marked.
+    StateSet {
+        /// The board.
+        board: Id,
+        /// Each name with its value now.
+        #[serde(deserialize_with = "crate::state::names")]
+        values: State,
+    },
     /// Keep a content in the canvas's store, and answer its hash: [`ContentKept`](crate::ContentKept). An item names
     /// it by that hash from then on, in place of its bytes ([`Content::Stored`](crate::Content::Stored)). The store is
     /// the canvas's, not a session's, so it needs no session. A content the store holds already is not written
@@ -206,6 +250,23 @@ pub enum Request {
         #[serde(default)]
         wait_secs: u32,
     },
+    /// Input in the person's place, for tests: the board's values after it, as
+    /// [`StateRead`](crate::StateRead) gives them. Only a canvas started for tests (with `CANVAS_HEADLESS` set) takes
+    /// it, and a canvas with a window refuses it with [`Code::BadRequest`], as the person's input is the person's.
+    /// The canvas draws the board's page off screen, as large as `size`, and feeds it each step in turn as the
+    /// person's pointer and keyboard would reach it; what the controls change goes to the board's values as the
+    /// person's changes go. A step that does not read, or aims at an item the board lacks or at an item that is no
+    /// control, is refused before any step runs. The page keeps what has the keyboard focus from one call to the
+    /// next, so text typed in one call goes into the field clicked in the call before.
+    StandIn {
+        /// The board.
+        board: Id,
+        /// The steps, in order: up to [`Step::MOST_IN_A_CALL`].
+        input: Vec<Step>,
+        /// The size of the page the steps meet; 1280x800 when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<Size>,
+    },
 }
 
 impl Request {
@@ -225,10 +286,13 @@ impl Request {
         "item_put",
         "item_remove",
         "layout_set",
+        "state_get",
+        "state_set",
         "content_put",
         "content_has",
         "snapshot",
         "events",
+        "stand_in",
     ];
 
     /// The request's name, as `command` carries it.
@@ -247,10 +311,13 @@ impl Request {
             Self::ItemPut { .. } => "item_put",
             Self::ItemRemove { .. } => "item_remove",
             Self::LayoutSet { .. } => "layout_set",
+            Self::StateGet { .. } => "state_get",
+            Self::StateSet { .. } => "state_set",
             Self::ContentPut { .. } => "content_put",
             Self::ContentHas { .. } => "content_has",
             Self::Snapshot { .. } => "snapshot",
             Self::Events { .. } => "events",
+            Self::StandIn { .. } => "stand_in",
         }
     }
 
@@ -268,12 +335,14 @@ impl Request {
         )
     }
 
-    /// Whether the request carries content, and so is read with the cap of [`MAX_LINE_BYTES`] rather than
-    /// [`MAX_SMALL_LINE_BYTES`]: `item_put`, `content_put`, `board_apply` and `board_patch`.
+    /// Whether the request carries content or long values, and so is read with the cap of [`MAX_LINE_BYTES`] rather
+    /// than [`MAX_SMALL_LINE_BYTES`], on a path of its own: `item_put`, `content_put`, `board_apply`, `board_patch`
+    /// and `state_set`, whose values may hold texts of up to [`MAX_STATE_TEXT_BYTES`](crate::MAX_STATE_TEXT_BYTES)
+    /// each.
     pub fn carries_content(command: &str) -> bool {
         matches!(
             command,
-            "item_put" | "content_put" | "board_apply" | "board_patch"
+            "item_put" | "content_put" | "board_apply" | "board_patch" | "state_set"
         )
     }
 
@@ -366,10 +435,12 @@ fn bad_size(text: &str) -> Failure {
 /// - Any other call in another protocol version is refused with [`Code::ProtocolMismatch`] before the rest of it is
 ///   read, since its shape may be one this build does not know.
 /// - A line past [`MAX_LINE_BYTES`] is refused with [`Code::TooLarge`], and so is one past
-///   [`MAX_SMALL_LINE_BYTES`] unless it is an `item_put`, a `content_put`, a `board_apply` or a `board_patch`, the
-///   calls that carry content ([`Request::carries_content`]). Each of those is read straight into place, without the
-///   intermediate copy of the whole line that reading a [`Request`] makes, and a table in an item past its caps, or a
-///   patch past [`MAX_PATCH_CHANGES`], is refused with [`Code::TooLarge`] where reading passes them.
+///   [`MAX_SMALL_LINE_BYTES`] unless it is an `item_put`, a `content_put`, a `board_apply`, a `board_patch` or a
+///   `state_set`, the calls that carry content or long values ([`Request::carries_content`]). Each of those is read
+///   straight into place, without the intermediate copy of the whole line that reading a [`Request`] makes, and a
+///   table in an item past its caps, a patch past [`MAX_PATCH_CHANGES`], or a state past
+///   [`MAX_STATE_NAMES`](crate::MAX_STATE_NAMES), is refused with [`Code::TooLarge`] where reading passes them; so
+///   is a `state_get` that asks for more names than that.
 /// - A line that does not read is refused with [`Code::BadRequest`].
 pub fn read_call(line: &str) -> Result<Call, Failure> {
     if line.len() > MAX_LINE_BYTES {
@@ -442,6 +513,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
             let tables = crate::SharedCells::begin();
             let call: BoardApplyCall<'_> = serde_json::from_str(line).map_err(|error| {
                 crate::item::table_cap_failure(&error)
+                    .or_else(|| crate::state::names_cap_failure(&error))
                     .unwrap_or_else(|| bad_request(error.to_string()))
             })?;
             drop(tables);
@@ -450,7 +522,9 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                 title,
                 items,
                 layout,
+                state,
                 show,
+                reset_state,
                 ..
             } = call.request;
             // The layout is read from its text once that is known to be no longer than a layout may be.
@@ -471,7 +545,9 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                     title,
                     items,
                     layout,
+                    state,
                     show,
+                    reset_state,
                 },
             });
         }
@@ -481,6 +557,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
             let call: BoardPatchCall<'_> = serde_json::from_str(line).map_err(|error| {
                 crate::item::table_cap_failure(&error)
                     .or_else(|| crate::patch::changes_cap_failure(&error))
+                    .or_else(|| crate::state::names_cap_failure(&error))
                     .unwrap_or_else(|| bad_request(error.to_string()))
             })?;
             drop(tables);
@@ -500,6 +577,20 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                 },
             });
         }
+        Some("state_set") => {
+            let call: StateSetCall = serde_json::from_str(line).map_err(|error| {
+                crate::state::names_cap_failure(&error)
+                    .unwrap_or_else(|| bad_request(error.to_string()))
+            })?;
+            return Ok(Call {
+                protocol,
+                session: call.session,
+                request: Request::StateSet {
+                    board: call.request.board,
+                    values: call.request.values,
+                },
+            });
+        }
         _ => {}
     }
     if line.len() > MAX_SMALL_LINE_BYTES {
@@ -510,11 +601,13 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                  content",
                 line.len()
             ),
-            "send less at once: only item_put, content_put, board_apply and board_patch carry content, and any other \
-             request is short",
+            "send less at once: only item_put, content_put, board_apply, board_patch and state_set carry content or \
+             long values, and any other request is short",
         ));
     }
-    serde_json::from_str(line).map_err(|error| bad_request(error.to_string()))
+    serde_json::from_str(line).map_err(|error| {
+        crate::state::names_cap_failure(&error).unwrap_or_else(|| bad_request(error.to_string()))
+    })
 }
 
 impl Call {
@@ -719,8 +812,12 @@ struct BoardApplyRequest<'a> {
     items: Vec<Item>,
     #[serde(default, borrow)]
     layout: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "crate::state::names_or_none")]
+    state: State,
     #[serde(default)]
     show: bool,
+    #[serde(default)]
+    reset_state: bool,
 }
 
 /// A `board_patch` call, read on a path of its own for the same reason as an [`ItemPutCall`]: its puts may carry
@@ -749,6 +846,29 @@ struct BoardPatchRequest<'a> {
     show: bool,
 }
 
+/// A `state_set` call, read on a path of its own for the same reason as an [`ItemPutCall`]: its values may hold long
+/// texts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateSetCall {
+    #[serde(rename = "protocol")]
+    _protocol: IgnoredAny,
+    #[serde(default)]
+    session: Option<Id>,
+    request: StateSetRequest,
+}
+
+/// The request of a [`StateSetCall`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateSetRequest {
+    #[serde(rename = "command")]
+    _command: IgnoredAny,
+    board: Id,
+    #[serde(deserialize_with = "crate::state::names")]
+    values: State,
+}
+
 /// A [`Change`] as a call carries it, its layout kept as its text, as a `board_apply`'s is: each is read once the
 /// layouts of the call are known to hold together no more than one layout may ([`crate::check_layouts_len`]).
 #[derive(Deserialize)]
@@ -759,6 +879,7 @@ enum ChangeWire<'a> {
     Set(ItemSet),
     Layout(#[serde(borrow)] &'a RawValue),
     Title(String),
+    State(#[serde(deserialize_with = "crate::state::names")] BTreeMap<Id, Option<StateValue>>),
 }
 
 /// A patch's changes, read with their count capped at [`MAX_PATCH_CHANGES`]: reading stops at the first past it.
@@ -816,6 +937,7 @@ fn read_changes(changes: Vec<ChangeWire<'_>>) -> Result<Vec<Change>, Failure> {
                     })?)
                 }
                 ChangeWire::Title(title) => Change::Title(title),
+                ChangeWire::State(names) => Change::State(names),
             })
         })
         .collect()
@@ -881,7 +1003,9 @@ mod tests {
                 title: None,
                 items: vec![],
                 layout: None,
+                state: State::new(),
                 show: false,
+                reset_state: false,
             },
             json!({ "command": "board_apply", "board": "plan" }),
         );
@@ -900,7 +1024,9 @@ mod tests {
                     },
                 }],
                 layout: Some(Node::new(crate::Part::Item(id("figure")))),
+                state: State::new(),
                 show: false,
+                reset_state: false,
             },
             json!({
                 "command": "board_apply",
@@ -1031,6 +1157,260 @@ mod tests {
                 ]
             }),
         );
+        round_trip(
+            Request::BoardApply {
+                board: id("song"),
+                title: None,
+                items: vec![],
+                layout: None,
+                state: State::from([
+                    (id("bpm"), StateValue::Number(90.0)),
+                    (id("key"), StateValue::Text("Am".into())),
+                    (id("playing"), StateValue::Bool(false)),
+                ]),
+                show: false,
+                reset_state: true,
+            },
+            json!({
+                "command": "board_apply",
+                "board": "song",
+                "state": { "bpm": 90, "key": "Am", "playing": false },
+                "reset_state": true
+            }),
+        );
+        round_trip(
+            Request::BoardPatch {
+                board: id("song"),
+                changes: vec![Change::State(BTreeMap::from([
+                    (id("bpm"), Some(StateValue::Number(120.0))),
+                    (id("swing"), None),
+                ]))],
+                show: false,
+            },
+            json!({
+                "command": "board_patch",
+                "board": "song",
+                "changes": [{ "state": { "bpm": 120, "swing": null } }]
+            }),
+        );
+        round_trip(
+            Request::StateGet {
+                board: id("song"),
+                names: vec![],
+            },
+            json!({ "command": "state_get", "board": "song" }),
+        );
+        round_trip(
+            Request::StateGet {
+                board: id("song"),
+                names: vec![id("bpm"), id("key")],
+            },
+            json!({ "command": "state_get", "board": "song", "names": ["bpm", "key"] }),
+        );
+        round_trip(
+            Request::StateSet {
+                board: id("song"),
+                values: State::from([
+                    (id("bpm"), StateValue::Number(120.5)),
+                    (id("playing"), StateValue::Bool(true)),
+                ]),
+            },
+            json!({ "command": "state_set", "board": "song", "values": { "bpm": 120.5, "playing": true } }),
+        );
+        round_trip(
+            Request::StandIn {
+                board: id("song"),
+                input: vec![],
+                size: None,
+            },
+            json!({ "command": "stand_in", "board": "song", "input": [] }),
+        );
+        round_trip(
+            Request::StandIn {
+                board: id("song"),
+                input: vec![
+                    Step::Click {
+                        item: id("tempo"),
+                        at: Some([0.75, 0.5]),
+                    },
+                    Step::Drag {
+                        item: id("bars"),
+                        from: [0.5, 0.5],
+                        to: [0.9, 0.5],
+                    },
+                    Step::Type {
+                        text: "a note".into(),
+                    },
+                    Step::Key {
+                        key: "Enter".into(),
+                        ctrl: false,
+                        shift: true,
+                    },
+                ],
+                size: Some(Size {
+                    width: 640,
+                    height: 480,
+                }),
+            },
+            json!({
+                "command": "stand_in",
+                "board": "song",
+                "input": [
+                    { "click": "tempo", "at": [0.75, 0.5] },
+                    { "drag": "bars", "from": [0.5, 0.5], "to": [0.9, 0.5] },
+                    { "type": "a note" },
+                    { "key": "Enter", "shift": true }
+                ],
+                "size": { "width": 640, "height": 480 }
+            }),
+        );
+    }
+
+    #[test]
+    fn a_state_set_carries_long_values_past_the_small_cap_and_is_read_on_its_own_path() {
+        // As much text as a board's state holds together, which JSON writes in a line past the small cap.
+        let text = "x".repeat(crate::MAX_STATE_TEXT_BYTES);
+        let values: State = (0..crate::MAX_STATE_BYTES / crate::MAX_STATE_TEXT_BYTES)
+            .map(|n| (id(&format!("t{n}")), StateValue::Text(text.clone())))
+            .collect();
+        let call = Call::new(
+            Some(id("s1")),
+            Request::StateSet {
+                board: id("song"),
+                values,
+            },
+        );
+        let line = serde_json::to_string(&call).unwrap();
+        assert!(line.len() > MAX_SMALL_LINE_BYTES);
+        assert!(Request::carries_content("state_set"));
+        assert!(!Request::carries_content("state_get"));
+        assert_eq!(read_call(&line).unwrap(), call);
+        // The command may come last.
+        let last = r#"{"request": {"values": {"bpm": 90}, "board": "song", "command": "state_set"}, "session": "s1", "protocol": 1}"#;
+        assert_eq!(
+            read_call(last).unwrap().request,
+            Request::StateSet {
+                board: id("song"),
+                values: State::from([(id("bpm"), StateValue::Number(90.0))]),
+            }
+        );
+        let set = |values: &str| {
+            format!(
+                r#"{{"protocol": 1, "session": "s1", "request": {{"command": "state_set", "board": "song", "values": {values}}}}}"#
+            )
+        };
+        for (values, reason) in [
+            (r#"{"bpm": null}"#, "a number, true or false, or a string"),
+            (r#"{"bpm": [90]}"#, "a number, true or false, or a string"),
+            (r#"{"a b": 90}"#, "an id"),
+            (
+                r#"{"bpm": 90, "bpm": 120}"#,
+                "the name `bpm` is given twice",
+            ),
+            ("[]", "an object of names"),
+        ] {
+            let failure = read_call(&set(values)).unwrap_err();
+            assert_eq!(failure.code, Code::BadRequest, "{values}");
+            assert!(
+                failure.message.contains(reason),
+                "{values}: {}",
+                failure.message
+            );
+        }
+        let without = r#"{"protocol": 1, "session": "s1", "request": {"command": "state_set", "board": "song"}}"#;
+        assert!(read_call(without).unwrap_err().message.contains("values"));
+        let extra = r#"{"protocol": 1, "session": "s1", "request": {"command": "state_set", "board": "song", "values": {}, "colour": 1}}"#;
+        assert!(read_call(extra).unwrap_err().message.contains("colour"));
+    }
+
+    #[test]
+    fn a_state_past_its_names_is_too_large_wherever_a_call_carries_it_and_reading_stops_there() {
+        let names = |count: usize| {
+            let entries: Vec<String> = (0..count).map(|n| format!(r#""n{n}": {n}"#)).collect();
+            format!("{{{}}}", entries.join(", "))
+        };
+        let lines = |state: &str| {
+            [
+                format!(
+                    r#"{{"protocol": 1, "session": "s1", "request": {{"command": "state_set", "board": "song", "values": {state}}}}}"#
+                ),
+                format!(
+                    r#"{{"protocol": 1, "session": "s1", "request": {{"command": "board_apply", "board": "song", "state": {state}}}}}"#
+                ),
+                format!(
+                    r#"{{"protocol": 1, "session": "s1", "request": {{"command": "board_patch", "board": "song", "changes": [{{"state": {state}}}]}}}}"#
+                ),
+            ]
+        };
+        for line in lines(&names(crate::MAX_STATE_NAMES)) {
+            assert!(read_call(&line).is_ok(), "{}", &line[..120]);
+        }
+        for line in lines(&names(crate::MAX_STATE_NAMES + 1)) {
+            let failure = read_call(&line).unwrap_err();
+            assert_eq!(failure.code, Code::TooLarge, "{}", &line[..120]);
+            assert!(
+                failure.message.starts_with(&format!(
+                    "a board's state holds at most {} names",
+                    crate::MAX_STATE_NAMES
+                )),
+                "{}",
+                failure.message
+            );
+        }
+        // A document's state of null is none, as its title's and its layout's are.
+        let none = r#"{"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "song", "state": null}}"#;
+        let Request::BoardApply { state, .. } = read_call(none).unwrap().request else {
+            panic!("not an apply")
+        };
+        assert!(state.is_empty());
+        assert_eq!(
+            serde_json::from_str::<Request>(
+                r#"{"command": "board_apply", "board": "song", "state": null}"#
+            )
+            .unwrap(),
+            read_call(none).unwrap().request
+        );
+        // A state small enough reads, with what a document's state may not hold left to the document's checks.
+        let long = format!(
+            r#"{{"key": "{}"}}"#,
+            "w".repeat(crate::MAX_STATE_TEXT_BYTES + 1)
+        );
+        let Request::BoardApply { state, .. } = read_call(&lines(&long)[1]).unwrap().request else {
+            panic!("not an apply")
+        };
+        assert_eq!(state.len(), 1);
+    }
+
+    #[test]
+    fn a_state_get_that_asks_for_more_names_than_a_board_holds_is_too_large_where_reading_passes_them()
+     {
+        let get = |count: usize| {
+            let names: Vec<String> = (0..count).map(|n| format!(r#""n{n}""#)).collect();
+            format!(
+                r#"{{"protocol": 1, "session": "s1", "request": {{"command": "state_get", "board": "song", "names": [{}]}}}}"#,
+                names.join(", ")
+            )
+        };
+
+        let most = read_call(&get(crate::MAX_STATE_NAMES)).unwrap();
+        let past = read_call(&get(crate::MAX_STATE_NAMES + 1)).unwrap_err();
+        let bad = read_call(&get(1).replace("n0", "a b")).unwrap_err();
+
+        let Request::StateGet { names, .. } = most.request else {
+            panic!("not a state_get")
+        };
+        assert_eq!(names.len(), crate::MAX_STATE_NAMES);
+        assert_eq!(past.code, Code::TooLarge);
+        assert!(
+            past.message.starts_with(&format!(
+                "a `state_get` asks for at most {} names",
+                crate::MAX_STATE_NAMES
+            )),
+            "{}",
+            past.message
+        );
+        assert!(past.hint.contains("for none"), "{}", past.hint);
+        assert_eq!(bad.code, Code::BadRequest, "{}", bad.message);
     }
 
     #[test]
@@ -1393,7 +1773,9 @@ mod tests {
                     content: Content::Text { text },
                 }],
                 layout: None,
+                state: State::new(),
                 show: false,
+                reset_state: false,
             },
         );
         let line = serde_json::to_string(&call).unwrap();
@@ -1408,7 +1790,9 @@ mod tests {
                 title: None,
                 items: vec![],
                 layout: None,
+                state: State::new(),
                 show: false,
+                reset_state: false,
             }
         );
         for (line, reason) in [
@@ -1646,7 +2030,9 @@ mod tests {
                 title: None,
                 items: vec![],
                 layout: None,
+                state: State::new(),
                 show: false,
+                reset_state: false,
             }
             .needs_session()
         );
@@ -1707,7 +2093,9 @@ mod tests {
                 title: None,
                 items: vec![],
                 layout: None,
+                state: State::new(),
                 show: true,
+                reset_state: false,
             },
             json!({ "command": "board_apply", "board": "plan", "show": true }),
         );

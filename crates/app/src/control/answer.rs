@@ -10,7 +10,8 @@ use symbios_canvas_protocol::{
 };
 
 use super::{Envelope, Kept};
-use crate::boards::{Boards, no_such_board};
+use crate::boards::{Boards, Document, no_such_board};
+use crate::stand_in::{self, StandIn};
 use crate::tabs::Tabs;
 
 /// The calls waiting for the app, handed over by the socket's threads.
@@ -65,7 +66,10 @@ fn answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Answer {
 fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answer, Failure> {
     Ok(match &call.request {
         Request::Status => Answer::done(status(world)),
-        Request::Describe => Answer::done(describe::description()),
+        // A canvas started for tests lists the requests for tests among those it answers.
+        Request::Describe => Answer::done(describe::description_when(
+            world.contains_resource::<StandIn>(),
+        )),
         Request::Stop => {
             info!("stopping at a client's request");
             world.write_message(AppExit::Success);
@@ -82,21 +86,25 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             board,
             title,
             layout,
+            state,
             show,
+            reset_state,
             ..
         } => {
             let session = call.require_session()?;
             let Some(Kept::Items(items)) = kept else {
                 return Err(not_kept(call));
             };
-            let title = title.as_deref().unwrap_or(board.as_str());
-            let applied = world.resource_mut::<Boards>().apply(
-                session,
-                board,
-                title,
+            let document = Document {
+                title: title.as_deref().unwrap_or(board.as_str()).to_owned(),
                 items,
-                layout.clone(),
-            )?;
+                layout: layout.clone(),
+                state: state.clone(),
+            };
+            let applied =
+                world
+                    .resource_mut::<Boards>()
+                    .apply(session, board, document, *reset_state)?;
             retab(world, session, board);
             if *show {
                 world.resource_mut::<Tabs>().show(session, board);
@@ -149,6 +157,18 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             retab(world, session, board);
             Answer::done(written)
         }
+        Request::StateGet { board, names } => {
+            let session = call.require_session()?;
+            Answer::done(world.resource::<Boards>().state(session, board, names)?)
+        }
+        // Values are no revision: the board's tab is not marked.
+        Request::StateSet { board, values } => {
+            let session = call.require_session()?;
+            let written = world
+                .resource_mut::<Boards>()
+                .set_state(session, board, values)?;
+            Answer::done(written)
+        }
         Request::BoardList { all } => {
             let session = if *all {
                 None
@@ -165,6 +185,9 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             let session = call.require_session()?;
             let removed = world.resource_mut::<Boards>().remove(session, board)?;
             world.resource_mut::<Tabs>().remove(session, board);
+            if let Some(mut stand_in) = world.get_resource_mut::<StandIn>() {
+                stand_in.forget(session, board);
+            }
             Answer::done(removed)
         }
         Request::BoardShow { board } => {
@@ -193,6 +216,11 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
                 "`snapshot` was to be answered in one frame, and a picture takes several",
                 "this is a bug in the canvas: report it with the command",
             ));
+        }
+        // Only a canvas started for tests takes it; one with a window refuses it.
+        Request::StandIn { board, input, size } => {
+            let session = call.require_session()?;
+            Answer::done(stand_in::answer(world, session, board, input, *size)?)
         }
         other => {
             let command = other.command();
@@ -468,7 +496,9 @@ mod tests {
                 title: None,
                 items: vec![],
                 layout: None,
+                state: Default::default(),
                 show: false,
+                reset_state: false,
             },
             Request::BoardPatch {
                 board: id("plan"),
@@ -494,6 +524,14 @@ mod tests {
                 board: id("plan"),
                 layout: None,
             },
+            Request::StateGet {
+                board: id("plan"),
+                names: vec![],
+            },
+            Request::StateSet {
+                board: id("plan"),
+                values: Default::default(),
+            },
             Request::ContentPut {
                 bytes: symbios_canvas_protocol::Bytes(b"n".to_vec()),
             },
@@ -506,6 +544,11 @@ mod tests {
             Request::Events {
                 since: 0,
                 wait_secs: 0,
+            },
+            Request::StandIn {
+                board: id("plan"),
+                input: vec![],
+                size: None,
             },
         ]
     }
@@ -671,13 +714,16 @@ mod tests {
                     text: "the plan".into(),
                 },
             }];
-            let kept = items::keep_document(&store, None, &items, None).unwrap();
+            let kept =
+                items::keep_document(&store, None, &items, None, &Default::default()).unwrap();
             let request = Request::BoardApply {
                 board: id("plan"),
                 title: None,
                 items,
                 layout: None,
+                state: Default::default(),
                 show: false,
+                reset_state: false,
             };
             answer(
                 world,
@@ -700,7 +746,9 @@ mod tests {
                 title: None,
                 items: vec![],
                 layout: None,
+                state: Default::default(),
                 show: false,
+                reset_state: false,
             },
         ));
 
@@ -926,13 +974,15 @@ mod tests {
         let store = Store::open(&dir.join("store"), u64::MAX).unwrap();
         done(from(&mut world, Some("s1"), board_new("notes", "Notes")));
         let apply = |world: &mut World, show: bool| {
-            let kept = items::keep_document(&store, None, &[], None).unwrap();
+            let kept = items::keep_document(&store, None, &[], None, &Default::default()).unwrap();
             let request = Request::BoardApply {
                 board: id("plan"),
                 title: None,
                 items: vec![],
                 layout: None,
+                state: Default::default(),
                 show,
+                reset_state: false,
             };
             answer(
                 world,
@@ -990,6 +1040,218 @@ mod tests {
     }
 
     #[test]
+    fn state_is_read_and_set_by_calls_and_a_set_makes_no_revision_and_leaves_the_tab_unmarked() {
+        let (mut world, _calls) = world_with_inbox();
+        let apply = Request::BoardApply {
+            board: id("song"),
+            title: None,
+            items: vec![],
+            layout: None,
+            state: serde_json::from_value(serde_json::json!({"bpm": 90, "key": "Am"})).unwrap(),
+            show: false,
+            reset_state: false,
+        };
+        done(answer(
+            &mut world,
+            &Call::new(Some(id("s1")), apply),
+            Some(Kept::Items(vec![])),
+        ));
+        world.resource_mut::<Tabs>().look();
+        let state_set = |values: serde_json::Value| Request::StateSet {
+            board: id("song"),
+            values: serde_json::from_value(values).unwrap(),
+        };
+        let state_get = |names: &[&str]| Request::StateGet {
+            board: id("song"),
+            names: names.iter().map(|name| id(name)).collect(),
+        };
+
+        let set = done(from(
+            &mut world,
+            Some("s1"),
+            state_set(serde_json::json!({"bpm": 120})),
+        ));
+        let marked = world.resource::<Tabs>().tabs()[0].is_marked();
+        let same = done(from(
+            &mut world,
+            Some("s1"),
+            state_set(serde_json::json!({"bpm": 120})),
+        ));
+        let wrong = failed(from(
+            &mut world,
+            Some("s1"),
+            state_set(serde_json::json!({"bpm": "fast"})),
+        ));
+        let every = done(from(&mut world, Some("s1"), state_get(&[])));
+        let one = done(from(&mut world, Some("s1"), state_get(&["key"])));
+        let unknown = failed(from(&mut world, Some("s1"), state_get(&["tempo"])));
+        let elsewhere = failed(from(&mut world, Some("s2"), state_get(&[])));
+        let board = done(from(
+            &mut world,
+            Some("s1"),
+            Request::BoardGet {
+                board: id("song"),
+                revision: None,
+            },
+        ));
+
+        assert_eq!(set, serde_json::json!({"board": "song", "changed": true}));
+        assert!(
+            !marked,
+            "values are no revision, and leave the tab as it was"
+        );
+        assert_eq!(same, serde_json::json!({"board": "song", "changed": false}));
+        assert_eq!(
+            (wrong.code, wrong.problems[0].at.as_str()),
+            (Code::BadDocument, "values.bpm")
+        );
+        assert_eq!(
+            every,
+            serde_json::json!({"board": "song", "state": {"bpm": 120, "key": "Am"}})
+        );
+        assert_eq!(
+            one,
+            serde_json::json!({"board": "song", "state": {"key": "Am"}})
+        );
+        assert_eq!(unknown.code, Code::NoSuchState);
+        assert_eq!(elsewhere.code, Code::NoSuchBoard);
+        assert_eq!(
+            (&board["revision"], &board["state"]),
+            (
+                &serde_json::json!(1),
+                &serde_json::json!({"bpm": 90, "key": "Am"})
+            ),
+            "the board gives the starting values its document declares"
+        );
+    }
+
+    #[test]
+    fn a_canvas_with_a_window_refuses_stand_in_input_and_its_description_leaves_the_request_out() {
+        let (mut world, _calls) = world_with_inbox();
+        done(from(&mut world, Some("s1"), board_new("song", "Song")));
+        let stand_in = || Request::StandIn {
+            board: id("song"),
+            input: vec![],
+            size: None,
+        };
+
+        let refused = failed(from(&mut world, Some("s1"), stand_in()));
+        let described: describe::Description =
+            serde_json::from_value(done(from(&mut world, None, Request::Describe))).unwrap();
+        world.init_resource::<StandIn>();
+        let for_tests: describe::Description =
+            serde_json::from_value(done(from(&mut world, None, Request::Describe))).unwrap();
+
+        assert_eq!(refused.code, Code::BadRequest);
+        assert!(
+            refused
+                .message
+                .starts_with("only a canvas started for tests takes stand-in input"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            !described
+                .requests
+                .iter()
+                .any(|command| command == "stand_in")
+        );
+        assert_eq!(for_tests, describe::description_when(true));
+        assert_eq!(
+            for_tests.requests.last().map(String::as_str),
+            Some("stand_in")
+        );
+    }
+
+    #[test]
+    fn the_stand_ins_input_changes_values_as_the_persons_does_with_no_revision_and_no_tab_mark() {
+        let (mut world, _calls) = world_with_inbox();
+        let dir = TestDir::new("answer-stand-in");
+        world.insert_resource(
+            Store::open(&dir.join("store"), symbios_canvas_protocol::MAX_STORE_BYTES).unwrap(),
+        );
+        world.insert_resource(crate::control::Waker::Headless(mpsc::channel().0));
+        world.init_resource::<StandIn>();
+        let play = symbios_canvas_protocol::HeldItem {
+            id: id("play"),
+            title: None,
+            caption: None,
+            content: serde_json::from_value(
+                serde_json::json!({"kind": "button", "label": "Play", "value": "plays"}),
+            )
+            .unwrap(),
+        };
+        let apply = Request::BoardApply {
+            board: id("song"),
+            title: None,
+            items: vec![Item {
+                id: id("play"),
+                title: None,
+                caption: None,
+                content: serde_json::from_value(
+                    serde_json::json!({"kind": "button", "label": "Play", "value": "plays"}),
+                )
+                .unwrap(),
+            }],
+            layout: None,
+            state: serde_json::from_value(serde_json::json!({"plays": 0})).unwrap(),
+            show: false,
+            reset_state: false,
+        };
+        done(answer(
+            &mut world,
+            &Call::new(Some(id("s1")), apply),
+            Some(Kept::Items(vec![play])),
+        ));
+        world.resource_mut::<Tabs>().look();
+        let press = Request::StandIn {
+            board: id("song"),
+            input: serde_json::from_value(serde_json::json!([{"click": "play"}])).unwrap(),
+            size: None,
+        };
+
+        let pressed = done(from(&mut world, Some("s1"), press));
+        let marked = world.resource::<Tabs>().tabs()[0].is_marked();
+        let paged = world.resource::<StandIn>().has_page(&id("s1"), &id("song"));
+        let read = done(from(
+            &mut world,
+            Some("s1"),
+            Request::StateGet {
+                board: id("song"),
+                names: vec![],
+            },
+        ));
+        let board = done(from(
+            &mut world,
+            Some("s1"),
+            Request::BoardGet {
+                board: id("song"),
+                revision: None,
+            },
+        ));
+        done(from(
+            &mut world,
+            Some("s1"),
+            Request::BoardRemove { board: id("song") },
+        ));
+
+        assert_eq!(
+            pressed,
+            serde_json::json!({"board": "song", "state": {"plays": 1}})
+        );
+        assert!(
+            !marked,
+            "a control's change is no revision, and leaves the tab as it was"
+        );
+        assert_eq!(read, pressed);
+        assert_eq!(board["revision"], serde_json::json!(1));
+        assert!(
+            paged && !world.resource::<StandIn>().has_page(&id("s1"), &id("song")),
+            "the stand-in's page stays with its board, and goes with it"
+        );
+    }
+
+    #[test]
     fn a_board_request_without_a_session_is_refused_but_a_list_of_all_needs_none() {
         let (mut world, _calls) = world_with_inbox();
         for request in [
@@ -1001,6 +1263,14 @@ mod tests {
             },
             Request::BoardRemove { board: id("plan") },
             Request::BoardShow { board: id("plan") },
+            Request::StateGet {
+                board: id("plan"),
+                names: vec![],
+            },
+            Request::StateSet {
+                board: id("plan"),
+                values: Default::default(),
+            },
         ] {
             let command = request.command();
             let failure = failed(from(&mut world, None, request));

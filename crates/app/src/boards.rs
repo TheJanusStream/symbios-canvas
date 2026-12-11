@@ -1,29 +1,48 @@
 //! The boards: every session's pages, in the order they were made, which is the order of their tabs. A session
 //! reaches only its own boards; two sessions can each have a board of one id.
 //!
-//! A board here is its document at its latest revision: its title, its items and its layout. An item names its
-//! content, which the store keeps, by hash. Each revision is kept on disk as it is made ([`Disk`]): the boards come
-//! back at their latest revisions when the canvas starts again, and an older revision reads back from there.
+//! A board here is its document at its latest revision: its title, its items, its layout and the names of its state
+//! with their starting values; and the values of its state now, which are no revision. An item names its content,
+//! which the store keeps, by hash. Each revision is kept on disk as it is made ([`Disk`]), and the values whenever
+//! they change: the boards come back at their latest revisions, with their values, when the canvas starts again, and
+//! an older revision reads back from there.
+//!
+//! A board's values follow its document by one rule, whatever declares the names ([`keep_or_start`]): a name keeps
+//! its value while the document declares it with a starting value of the value's type, and starts from its starting
+//! value when it is new, when its type changes, or when an apply says to start again; a name the document declares no
+//! more goes with its value.
 //!
 //! A change is made to a draft of the board ([`Draft`]): the changes of a patch one after another, or the one change
 //! of a put, a remove, a layout or a title, which is a patch of one change. The draft becomes the board's next
-//! revision once that is kept on disk: a revision the disk cannot keep changes nothing and fails, so that the window
-//! never shows what a restart would lose.
+//! revision once that is kept on disk, and the values it changes with it ([`Boards::keep`]): what the disk cannot keep
+//! changes nothing and fails, so that the window never shows what a restart would lose.
+//!
+//! A control on a board shows a value its state declares, of the control's type: a put of one meets the state as the
+//! changes before it left it, and a change that takes away a name a control shows, or gives it another type, fails
+//! ([`Draft::shows`], [`Draft::declare`]). What the person changes through a control comes in one way, with where it
+//! came from ([`Boards::operate`]), and is written at the end of the frame, at most every [`WRITE_EVERY`] while the
+//! person keeps changing it.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use bevy::log::warn;
-use bevy::prelude::Resource;
+use bevy::app::AppExit;
+use bevy::log::{debug, warn};
+use bevy::prelude::{MessageReader, Res, ResMut, Resource};
+use symbios_canvas_protocol::control::Shows;
 use symbios_canvas_protocol::{
     Board as BoardAnswer, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved,
     BoardSummary, Change, Code, Failure, HeldContent, HeldItem, Id, ItemRemoved, ItemSet,
-    ItemWritten, LayoutWritten, MAX_BOARD_ITEMS, Node, Problem, check_label,
+    ItemWritten, LayoutWritten, MAX_BOARD_ITEMS, MAX_STATE_NAMES, Node, Problem, State, StateRead,
+    StateType, StateValue, StateWritten, check_label, check_state_change, check_state_len,
 };
 
+use crate::control::Waker;
 use crate::persist::{Disk, Saved};
 
-/// One board: whose it is, and its document at its latest revision.
+/// One board: whose it is, its document at its latest revision, and the values of its state now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Board {
     /// The session the board belongs to.
@@ -40,6 +59,17 @@ pub struct Board {
     pub layout: Option<Node>,
     /// Its items, in the order they were put.
     pub items: Vec<HeldItem>,
+    /// The names of its state its document declares, each with its starting value.
+    pub state: State,
+    /// The values of its state now: one for each name `state` declares, of the type of its starting value.
+    pub values: State,
+    /// Whether its values have changed since they were last kept on disk: those a call changes are kept before it
+    /// answers, and those that could not be moved into place behind a kept revision ([`Boards::keep`]) are written
+    /// again a moment later ([`Boards::save_values`]), and at the latest when the canvas ends ([`keep_values`]).
+    pub unsaved: bool,
+    /// When its values were last written at the end of a frame, for the person's changes or a retry: the person's
+    /// changes wait until [`WRITE_EVERY`] after it to be written again ([`Boards::save_values`]).
+    pub written: Option<Instant>,
 }
 
 impl Board {
@@ -65,6 +95,7 @@ impl Board {
             revision: self.revision,
             layout: self.layout.clone(),
             items: self.items.clone(),
+            state: self.state.clone(),
         }
     }
 
@@ -78,10 +109,12 @@ impl Board {
             revision: self.revision,
             layout: self.layout.clone(),
             items: self.items.clone(),
+            state: self.state.clone(),
         }
     }
 }
 
+/// A board as its revision on disk holds it, its values its starting values.
 impl From<Saved> for Board {
     fn from(saved: Saved) -> Self {
         Self {
@@ -92,11 +125,30 @@ impl From<Saved> for Board {
             revision: saved.revision,
             layout: saved.layout,
             items: saved.items,
+            values: saved.state.clone(),
+            state: saved.state,
+            unsaved: false,
+            written: None,
         }
     }
 }
 
-/// Every board, in the order the boards were made, and the disk that keeps their revisions.
+/// The values a board's state holds once its document declares `declared`: for each name, its value in `held` when
+/// that is of the type of the name's starting value and keeps its caps, unless `reset`, and its starting value
+/// otherwise. A name `declared` does not have is gone, with its value.
+pub fn keep_or_start(declared: &State, held: &State, reset: bool) -> State {
+    declared
+        .iter()
+        .map(|(name, start)| {
+            let kept = held.get(name).filter(|value| {
+                !reset && value.type_of() == start.type_of() && value.check(name.as_str()).is_ok()
+            });
+            (name.clone(), kept.unwrap_or(start).clone())
+        })
+        .collect()
+}
+
+/// Every board, in the order the boards were made, and the disk that keeps their revisions and their values.
 #[derive(Resource, Debug, Default)]
 pub struct Boards {
     boards: Vec<Board>,
@@ -104,13 +156,53 @@ pub struct Boards {
     disk: Option<Disk>,
     /// The place in the order of making that the next new board takes.
     next_made: u64,
+    /// When values the disk could not keep are tried again, so that a disk that keeps failing is not tried, and
+    /// told of in the log, in every frame.
+    retry_at: Option<Instant>,
+    /// The time a thread waits to wake the canvas at, for values that wait ([`Boards::wake_when_due`]), so that one
+    /// waits at a time.
+    waking: Option<Instant>,
+}
+
+/// How long values the disk could not keep wait before they are written again.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// The least time between two writes of a board's values that the person's changes make: while the person keeps
+/// dragging a slider or typing, the values are written at most four times a second, and the last change always.
+pub const WRITE_EVERY: Duration = Duration::from_millis(250);
+
+/// Where a change of a board's values that no call makes comes from: the person, through a control in the window, or
+/// the stand-in, which a canvas started for tests takes in the person's place (`stand_in`). The events of milestone
+/// M2 (canvas #17) are to say which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The person, in the window.
+    Person,
+    /// The stand-in, in place of the person, for tests.
+    StandIn,
+}
+
+impl Source {
+    /// Who it is, as the log says it.
+    fn who(self) -> &'static str {
+        match self {
+            Self::Person => "the person",
+            Self::StandIn => "the stand-in",
+        }
+    }
 }
 
 impl Boards {
-    /// The boards that `disk` keeps, each at its latest revision that reads, which keep every revision made from now
-    /// on there.
+    /// The boards that `disk` keeps, each at its latest revision that reads, with the values of its state that the
+    /// disk keeps for the names that revision declares, each of its type; any other name starts from its starting
+    /// value. Every revision made from now on, and every value set, is kept there.
     pub fn open(disk: Disk) -> Result<Self, String> {
-        let boards: Vec<Board> = disk.load()?.into_iter().map(Board::from).collect();
+        let mut boards: Vec<Board> = disk.load()?.into_iter().map(Board::from).collect();
+        for board in &mut boards {
+            if let Some(values) = disk.load_values(&board.session, &board.id)? {
+                board.values = keep_or_start(&board.state, &values, false);
+            }
+        }
         let next_made = boards
             .iter()
             .map(|board| board.made.saturating_add(1))
@@ -120,6 +212,8 @@ impl Boards {
             boards,
             disk: Some(disk),
             next_made,
+            retry_at: None,
+            waking: None,
         })
     }
 
@@ -135,14 +229,14 @@ impl Boards {
         if let Some(found) = self.find(session, board) {
             let mut draft = Draft::of(found, board);
             title.clone_into(&mut draft.title);
-            let (revision, _) = self.keep(session, board, draft)?;
+            let (revision, _) = self.keep(session, board, draft, false)?;
             return Ok(BoardCreated {
                 board: board.clone(),
                 revision,
                 created: false,
             });
         }
-        self.create(session, board, title, Vec::new(), None)?;
+        self.create(session, board, title, Vec::new(), None, State::new())?;
         Ok(BoardCreated {
             board: board.clone(),
             revision: 1,
@@ -150,20 +244,27 @@ impl Boards {
         })
     }
 
-    /// Makes the session's board `board` what a document says: its title, its items in their order, and its layout,
-    /// each checked already ([`crate::items::keep_document`]). A board the session does not have is made at
-    /// revision 1; on one it has, the document replaces all three, and the items it does not name go. A document
-    /// the board is already makes no revision.
+    /// Makes the session's board `board` what a document says: its title, its items in their order, its layout and
+    /// the names of its state with their starting values, each checked already ([`crate::items::keep_document`]). A
+    /// board the session does not have is made at revision 1, its values its starting values; on one it has, the
+    /// document replaces all four, the items it does not name go, and its values follow the names it declares
+    /// ([`keep_or_start`]), each starting again when `reset`. A document the board is already makes no revision,
+    /// and leaves its values as they are, unless `reset`.
     pub fn apply(
         &mut self,
         session: &Id,
         board: &Id,
-        title: &str,
-        items: Vec<HeldItem>,
-        layout: Option<Node>,
+        document: Document,
+        reset: bool,
     ) -> Result<BoardApplied, Failure> {
         if self.find(session, board).is_none() {
-            self.create(session, board, title, items, layout)?;
+            let Document {
+                title,
+                items,
+                layout,
+                state,
+            } = document;
+            self.create(session, board, &title, items, layout, state)?;
             return Ok(BoardApplied {
                 board: board.clone(),
                 revision: 1,
@@ -171,8 +272,8 @@ impl Boards {
                 changed: true,
             });
         }
-        let draft = Draft::new(board, title.to_owned(), items, layout);
-        let (revision, changed) = self.keep(session, board, draft)?;
+        let draft = Draft::new(board, document);
+        let (revision, changed) = self.keep(session, board, draft, reset)?;
         Ok(BoardApplied {
             board: board.clone(),
             revision,
@@ -216,7 +317,7 @@ impl Boards {
             };
             match (change, kept) {
                 (Change::Put(item), Ok(Some(held))) => {
-                    if let Err(failure) = draft.put(held) {
+                    if let Err(failure) = draft.shows(&held).and_then(|()| draft.put(held)) {
                         draft.stand_in(&item.id, item.content.kind());
                         problem(failure);
                     }
@@ -253,12 +354,17 @@ impl Boards {
                         problem(failure);
                     }
                 }
+                (Change::State(names), _) => {
+                    if let Err(failure) = draft.declare(names) {
+                        problem(failure);
+                    }
+                }
             }
         }
         if !problems.is_empty() {
             return Err(Failure::patch(problems));
         }
-        let (revision, changed) = self.keep(session, board, draft)?;
+        let (revision, changed) = self.keep(session, board, draft, false)?;
         Ok(BoardPatched {
             board: board.clone(),
             revision,
@@ -266,7 +372,9 @@ impl Boards {
         })
     }
 
-    /// Makes a board the session does not have, at revision 1, with what it holds, and keeps that revision on disk.
+    /// Makes a board the session does not have, at revision 1, with what it holds, its values its starting values,
+    /// and keeps that revision on disk. Its values need no file of their own until they change: a board without one
+    /// starts from its starting values.
     fn create(
         &mut self,
         session: &Id,
@@ -274,6 +382,7 @@ impl Boards {
         title: &str,
         items: Vec<HeldItem>,
         layout: Option<Node>,
+        state: State,
     ) -> Result<(), Failure> {
         let made = Board {
             session: session.clone(),
@@ -283,6 +392,10 @@ impl Boards {
             revision: 1,
             layout,
             items,
+            values: state.clone(),
+            state,
+            unsaved: false,
+            written: None,
         };
         if let Some(disk) = &self.disk {
             // A board made anew starts with no revisions on disk. A directory a board of its id left, whose
@@ -360,6 +473,7 @@ impl Boards {
                 revision: saved.revision,
                 layout: saved.layout,
                 items: saved.items,
+                state: saved.state,
             }),
             Ok(None) => Err(Failure::new(
                 Code::NoSuchRevision,
@@ -392,8 +506,12 @@ impl Boards {
             .ok_or_else(|| no_such_board(board))?;
         let id = item.id.clone();
         let mut draft = Draft::of(found, board);
+        // A control meets the board's state as it is, at the place of its value in the call.
+        draft.shows(&item).map_err(|failure| {
+            Failure::values(vec![Problem::new("item.content.value", Some(&id), failure)])
+        })?;
         let replaced = draft.put(item)?;
-        let (revision, _) = self.keep(session, board, draft)?;
+        let (revision, _) = self.keep(session, board, draft, false)?;
         Ok(ItemWritten {
             board: board.clone(),
             item: id,
@@ -415,7 +533,7 @@ impl Boards {
             .ok_or_else(|| no_such_board(board))?;
         let mut draft = Draft::of(found, board);
         let removed = draft.remove(item);
-        let (revision, _) = self.keep(session, board, draft)?;
+        let (revision, _) = self.keep(session, board, draft, false)?;
         Ok(ItemRemoved {
             board: board.clone(),
             item: item.clone(),
@@ -438,11 +556,275 @@ impl Boards {
             .ok_or_else(|| no_such_board(board))?;
         let mut draft = Draft::of(found, board);
         draft.lay_out(layout)?;
-        let (revision, _) = self.keep(session, board, draft)?;
+        let (revision, _) = self.keep(session, board, draft, false)?;
         Ok(LayoutWritten {
             board: board.clone(),
             revision,
         })
+    }
+
+    /// The values of the session's board's state now: every one, or those `names` names. A name the board's
+    /// document does not declare fails, with every such name asked for, each once. The request that names them
+    /// names at most [`MAX_STATE_NAMES`], as it is read.
+    pub fn state(&self, session: &Id, board: &Id, names: &[Id]) -> Result<StateRead, Failure> {
+        let found = self
+            .find(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        if names.is_empty() {
+            return Ok(StateRead {
+                board: board.clone(),
+                state: found.values.clone(),
+            });
+        }
+        let mut unknown: Vec<&Id> = Vec::new();
+        let mut told: HashSet<&Id> = HashSet::new();
+        for name in names {
+            if !found.values.contains_key(name) && told.insert(name) {
+                unknown.push(name);
+            }
+        }
+        if !unknown.is_empty() {
+            let listed: Vec<String> = unknown.iter().map(|name| format!("`{name}`")).collect();
+            let message = match listed.as_slice() {
+                [one] => format!("board `{board}` declares no {one} in its state"),
+                many => format!(
+                    "board `{board}` declares none of {} in its state",
+                    many.join(", ")
+                ),
+            };
+            return Err(Failure::new(
+                Code::NoSuchState,
+                message,
+                format!(
+                    "run `canvas state get {board}` for the names it declares; a name is declared in the document's \
+                     `state`, with its starting value, by `canvas board apply` or a patch's `state` change"
+                ),
+            ));
+        }
+        Ok(StateRead {
+            board: board.clone(),
+            state: names
+                .iter()
+                .filter_map(|name| Some((name.clone(), found.values.get(name)?.clone())))
+                .collect(),
+        })
+    }
+
+    /// Sets values of the session's board's state, together or not at all, as [`Boards::with_values`] checks them.
+    /// The values are kept on disk first, and the board takes them once they are there, so that values the disk
+    /// cannot keep change nothing, and fail. Values set to what they are change nothing, and nothing is written.
+    /// They make no revision. Answers whether a value changed.
+    pub fn set_state(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        values: &State,
+    ) -> Result<StateWritten, Failure> {
+        let index = self
+            .position(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        let next = self.with_values(index, values)?;
+        let changed = next != self.boards[index].values;
+        if changed {
+            self.write_values(index, next)?;
+        }
+        Ok(StateWritten {
+            board: board.clone(),
+            changed,
+        })
+    }
+
+    /// Sets values of the session's board that a control changed, which came from `source`, checked as the agent's are
+    /// ([`Boards::with_values`]): together or not at all. They make no revision and mark no tab, and they are kept by
+    /// marking the board's values unsaved, which the end of the frame writes ([`keep_values`]), at most every
+    /// [`WRITE_EVERY`] while they keep changing. Every change the person makes comes here, and every change the
+    /// stand-in makes in the person's place, so that what comes of one can say where it came from. Answers whether a
+    /// value changed.
+    pub fn operate(
+        &mut self,
+        source: Source,
+        session: &Id,
+        board: &Id,
+        values: &State,
+    ) -> Result<bool, Failure> {
+        let index = self
+            .position(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        let next = self.with_values(index, values)?;
+        let found = &mut self.boards[index];
+        if next == found.values {
+            return Ok(false);
+        }
+        debug!(
+            "board {session}/{board}: {} changed {}",
+            source.who(),
+            values.keys().map(Id::as_str).collect::<Vec<_>>().join(", ")
+        );
+        found.values = next;
+        found.unsaved = true;
+        Ok(true)
+    }
+
+    /// The values of the board at `index` once `values` are set: each name must be one its latest document declares,
+    /// and each value of the type of the name's starting value and within its caps. Values with problems fail with
+    /// every problem found, each at its value's place ([`Failure::values`]); and values that would leave the board's
+    /// text past [`MAX_STATE_BYTES`](symbios_canvas_protocol::MAX_STATE_BYTES) together fail with that, at
+    /// `values`. The agent's values come here before they are written at once ([`Boards::set_state`]), and the values
+    /// a control changes before they are kept by marking the board's values unsaved ([`Boards::operate`]).
+    fn with_values(&self, index: usize, values: &State) -> Result<State, Failure> {
+        let found = &self.boards[index];
+        let mut problems = Vec::new();
+        for (name, value) in values {
+            let failure = match found.state.get(name) {
+                None => Some(undeclared(&found.id, name)),
+                Some(start) if start.type_of() != value.type_of() => {
+                    Some(of_another_type(name, start.type_of(), value.type_of()))
+                }
+                Some(_) => value.check(name.as_str()).err(),
+            };
+            if let Some(failure) = failure {
+                problems.push(Problem::new(format!("values.{name}"), None, failure));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(Failure::values(problems));
+        }
+        let mut next = found.values.clone();
+        next.extend(
+            values
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        check_state_len(
+            &format!("the values of board `{}` would hold", found.id),
+            next.values(),
+        )
+        .map_err(|failure| Failure::values(vec![Problem::new("values", None, failure)]))?;
+        Ok(next)
+    }
+
+    /// Writes `values` to disk as the values of the board at `index`, and gives the board them once they are there:
+    /// values the disk cannot keep change nothing, and fail.
+    fn write_values(&mut self, index: usize, values: State) -> Result<(), Failure> {
+        let found = &self.boards[index];
+        if let Some(disk) = &self.disk {
+            disk.save_values(&found.session, &found.id, &values)
+                .map_err(|error| values_not_kept(&found.id, &error))?;
+        }
+        let board = &mut self.boards[index];
+        board.values = values;
+        board.unsaved = false;
+        Ok(())
+    }
+
+    /// Whether a board's values wait to be kept on disk ([`Boards::save_values`]).
+    pub fn has_unsaved(&self) -> bool {
+        self.boards.iter().any(|board| board.unsaved)
+    }
+
+    /// Keeps on disk the values of every board whose values have changed since they were last kept, each board's in
+    /// one file: what a frame changed is written once, however often it changed, and a board's values written less
+    /// than [`WRITE_EVERY`] before `now` wait until then, so that the person's changes write them at most four times
+    /// a second. Values the disk cannot keep stay in the board, are told of in the log, and are tried again
+    /// [`RETRY_AFTER`] later, not before. The end of the frame wakes an idle canvas when values that wait are due
+    /// ([`keep_values`]), and the canvas's end writes them whatever the wait.
+    pub fn save_values(&mut self, now: Instant) {
+        if self.retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.retry_at = None;
+        if !self.write_unsaved(now, false) {
+            self.retry_at = Some(now + RETRY_AFTER);
+        }
+    }
+
+    /// Keeps on disk, as the canvas ends, the values of every board whose values wait to be kept, however long
+    /// [`Boards::save_values`] would wait for a disk that failed or for the person's changes to settle: the last
+    /// chance to keep them.
+    pub fn save_at_exit(&mut self) {
+        self.retry_at = None;
+        self.write_unsaved(Instant::now(), true);
+    }
+
+    /// Writes the values of every board whose values wait to be kept and are due at `now`, each board's in one file,
+    /// or every one at the canvas's `end`; and tells of those the disk cannot keep in the log, as tried again or, at
+    /// the `end`, as lost. Whether every one written was kept.
+    fn write_unsaved(&mut self, now: Instant, end: bool) -> bool {
+        let Some(disk) = &self.disk else {
+            for board in &mut self.boards {
+                board.unsaved = false;
+            }
+            return true;
+        };
+        let mut kept = true;
+        let due = |board: &Board| {
+            end || board
+                .written
+                .is_none_or(|written| now >= written + WRITE_EVERY)
+        };
+        for board in self
+            .boards
+            .iter_mut()
+            .filter(|board| board.unsaved && due(board))
+        {
+            board.written = Some(now);
+            match disk.save_values(&board.session, &board.id, &board.values) {
+                Ok(()) => board.unsaved = false,
+                Err(error) => {
+                    let then = if end {
+                        "and are lost as the canvas ends"
+                    } else {
+                        "and are tried again"
+                    };
+                    warn!(
+                        "the values of board {}/{} could not be kept on disk, {then}: {error}",
+                        board.session, board.id
+                    );
+                    kept = false;
+                }
+            }
+        }
+        kept
+    }
+
+    /// When the values that wait to be kept are next due to be written: those the disk could not keep when they are
+    /// to be tried again, and otherwise the first of those the person's changes hold back ([`WRITE_EVERY`]).
+    fn due(&self) -> Option<Instant> {
+        self.retry_at.or_else(|| {
+            self.boards
+                .iter()
+                .filter(|board| board.unsaved)
+                .filter_map(|board| Some(board.written? + WRITE_EVERY))
+                .min()
+        })
+    }
+
+    /// Wakes the canvas, through `waker`, when values that wait are due to be written ([`Boards::due`]), as an idle
+    /// canvas draws no frame of its own: a thread sleeps until then. One at a time: none starts while one that wakes
+    /// the canvas by then still sleeps, and the frame it wakes looks again.
+    fn wake_when_due(&mut self, now: Instant, waker: &Waker) {
+        let Some(at) = self.due() else {
+            return;
+        };
+        if self
+            .waking
+            .is_some_and(|waking| waking > now && waking <= at)
+        {
+            return;
+        }
+        let wake = waker.clone();
+        let spawned = thread::Builder::new()
+            .name("values-due".into())
+            .spawn(move || {
+                thread::sleep(at.saturating_duration_since(Instant::now()));
+                wake.wake();
+            });
+        match spawned {
+            Ok(_) => self.waking = Some(at),
+            Err(error) => warn!(
+                "nothing wakes the canvas to keep the values that wait; the next call or input does: {error}"
+            ),
+        }
     }
 
     /// Removes the session's board, if it has one, with every revision of it on disk.
@@ -478,20 +860,75 @@ impl Boards {
         self.boards.iter().position(|held| held.is(session, board))
     }
 
-    /// Keeps `draft` of the session's board as its next revision, when it differs from the board. The revision is
-    /// kept on disk first, and the board takes it only once it is there, so that a revision the disk cannot keep
-    /// changes nothing, and fails. Answers the board's revision now, and whether the draft changed it. A draft that
-    /// stands in for an item ([`Draft::stand_in`]) belongs to a patch with problems, and never comes here.
-    fn keep(&mut self, session: &Id, board: &Id, draft: Draft<'_>) -> Result<(u64, bool), Failure> {
+    /// Keeps `draft` of the session's board as its next revision, when it differs from the board, with the values
+    /// its names leave ([`keep_or_start`]), each starting again when `reset`, or when the draft declared it no more
+    /// or gave it another type on the way ([`Draft::done`]). Values past
+    /// [`MAX_STATE_BYTES`](symbios_canvas_protocol::MAX_STATE_BYTES) of text together change nothing, and fail.
+    ///
+    /// Nothing changes until the disk keeps it, so that the window never shows what a restart would lose: values
+    /// that change with a revision are written beside their place first ([`Disk::prepare_values`]), the revision
+    /// next, and the values are moved into place last. Values or a revision the disk cannot write change nothing,
+    /// and fail; only when the last step fails, which a disk that wrote both beside it hardly does, the board keeps
+    /// the revision with its values waiting, written again a moment later ([`Boards::save_values`]) and when the
+    /// canvas ends. A draft that is the board already makes no revision; values it starts again are kept on disk
+    /// before the board takes them, as a `state_set`'s are. Answers the board's revision now, and whether the draft
+    /// changed it. A draft that stands in for an item ([`Draft::stand_in`]) belongs to a patch with problems, and
+    /// never comes here.
+    fn keep(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        draft: Draft<'_>,
+        reset: bool,
+    ) -> Result<(u64, bool), Failure> {
         let index = self
             .position(session, board)
             .ok_or_else(|| no_such_board(board))?;
-        let (title, items, layout) = draft.done();
+        let (
+            Document {
+                title,
+                items,
+                layout,
+                state,
+            },
+            restarted,
+        ) = draft.done();
         let found = &self.boards[index];
-        if title == found.title && items == found.items && layout == found.layout {
-            return Ok((found.revision, false));
+        let values = if restarted.is_empty() {
+            keep_or_start(&state, &found.values, reset)
+        } else {
+            let held: State = found
+                .values
+                .iter()
+                .filter(|(name, _)| !restarted.contains(*name))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            keep_or_start(&state, &held, reset)
+        };
+        check_state_len(
+            &format!("the values of board `{board}` would hold"),
+            values.values(),
+        )
+        .map_err(|mut failure| {
+            failure.hint = format!(
+                "start them again from their starting values with `canvas board apply --reset-state`, or set the \
+                 long values shorter with `canvas state set {board}` first"
+            );
+            failure
+        })?;
+        if title == found.title
+            && items == found.items
+            && layout == found.layout
+            && state == found.state
+        {
+            let revision = found.revision;
+            if values != found.values {
+                self.write_values(index, values)?;
+            }
+            return Ok((revision, false));
         }
-        let next = Board {
+        let changes_values = values != found.values;
+        let mut next = Board {
             session: found.session.clone(),
             id: found.id.clone(),
             made: found.made,
@@ -499,10 +936,33 @@ impl Boards {
             revision: found.revision + 1,
             layout,
             items,
+            state,
+            values,
+            unsaved: found.unsaved && !changes_values,
+            written: found.written,
         };
         if let Some(disk) = &self.disk {
+            let prepared = if changes_values {
+                Some(
+                    disk.prepare_values(&next.session, &next.id, &next.values)
+                        .map_err(|error| values_not_kept(&next.id, &error))?,
+                )
+            } else {
+                None
+            };
+            // Values prepared for a revision the disk cannot keep are removed as they drop.
             disk.save(&next.saved())
                 .map_err(|error| not_kept(&next, &error))?;
+            if let Some(Err(error)) = prepared.map(|prepared| prepared.commit()) {
+                warn!(
+                    "board {}/{}: revision {} is kept, and its values could not be moved into place; they are tried \
+                     again: {error}",
+                    next.session, next.id, next.revision
+                );
+                next.unsaved = true;
+                self.retry_at
+                    .get_or_insert_with(|| Instant::now() + RETRY_AFTER);
+            }
         }
         let revision = next.revision;
         self.boards[index] = next;
@@ -521,6 +981,56 @@ impl Boards {
     }
 }
 
+/// Keeps on disk, at the end of a frame, the values of the boards whose values changed since they were last kept
+/// ([`Boards::save_values`]): a frame in which none did costs a look at each board, and changes nothing. Values that
+/// wait, for a disk that failed or for the person's changes to settle, wake the canvas, through `waker`, when they
+/// are due ([`Boards::wake_when_due`]). In the frame the app ends in, every value that waits is written, the wait
+/// passed over ([`Boards::save_at_exit`]), as the window's geometry is kept then.
+pub fn keep_values(
+    mut exits: MessageReader<AppExit>,
+    mut boards: ResMut<Boards>,
+    waker: Res<Waker>,
+) {
+    if exits.read().next().is_some() {
+        if boards.has_unsaved() {
+            boards.save_at_exit();
+        }
+        return;
+    }
+    if boards.has_unsaved() {
+        let now = Instant::now();
+        boards.save_values(now);
+        if boards.has_unsaved() {
+            boards.wake_when_due(now, &waker);
+        }
+    }
+}
+
+/// A board's document as a board takes it, each part checked already: its title, its items, its layout, and the
+/// names of its state with their starting values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Document {
+    /// The title on the board's tab.
+    pub title: String,
+    /// Its items, in their order.
+    pub items: Vec<HeldItem>,
+    /// Its layout; `None` for the default, one column.
+    pub layout: Option<Node>,
+    /// The names of its state, each with its starting value.
+    pub state: State,
+}
+
+/// A document of `title`, `items` and `layout` that declares no state, as tests apply it.
+#[cfg(test)]
+pub fn document(title: &str, items: Vec<HeldItem>, layout: Option<Node>) -> Document {
+    Document {
+        title: title.to_owned(),
+        items,
+        layout,
+        state: State::new(),
+    }
+}
+
 /// A board's document while changes are made to it, before any is kept ([`Boards::keep`]): the changes of a patch,
 /// one after another, or the one change of an `item_put`, an `item_remove`, a `layout_set` or a new title, each
 /// meeting the board as those before it left it.
@@ -530,6 +1040,8 @@ struct Draft<'b> {
     title: String,
     items: Vec<HeldItem>,
     layout: Option<Node>,
+    /// The names of the board's state, each with its starting value.
+    state: State,
     /// The items whose put in a patch had a problem, each with the kind it would have been: the changes after it are
     /// checked as if it had worked, so that its problem is not told again as theirs.
     stand_ins: Vec<(Id, &'static str)>,
@@ -539,20 +1051,32 @@ struct Draft<'b> {
     /// The items removed since the layout was last set, which leave it together when the draft is done
     /// ([`Draft::done`]), as taking each out on its own would cost a pass over the layout for every one.
     removed: HashSet<Id>,
+    /// The names of the board's state that a change declared no more, or declared with a starting value of another
+    /// type: each starts from its starting value when the draft still declares it at the end, whatever the changes
+    /// after declared, as each change meets the board as those before it left it.
+    restarted: BTreeSet<Id>,
 }
 
 impl<'b> Draft<'b> {
-    /// A draft of the board `board` that holds these, to change.
-    fn new(board: &'b Id, title: String, items: Vec<HeldItem>, layout: Option<Node>) -> Self {
+    /// A draft of the board `board` that holds `document`, to change.
+    fn new(board: &'b Id, document: Document) -> Self {
+        let Document {
+            title,
+            items,
+            layout,
+            state,
+        } = document;
         let names = items.iter().map(|item| item.id.clone()).collect();
         Self {
             board,
             title,
             items,
             layout,
+            state,
             stand_ins: Vec::new(),
             names,
             removed: HashSet::new(),
+            restarted: BTreeSet::new(),
         }
     }
 
@@ -560,22 +1084,33 @@ impl<'b> Draft<'b> {
     fn of(found: &Board, board: &'b Id) -> Self {
         Self::new(
             board,
-            found.title.clone(),
-            found.items.clone(),
-            found.layout.clone(),
+            Document {
+                title: found.title.clone(),
+                items: found.items.clone(),
+                layout: found.layout.clone(),
+                state: found.state.clone(),
+            },
         )
     }
 
-    /// The board's title, items and layout as the changes left them, the items they removed taken out of the layout
-    /// with any row or column they leave empty.
-    fn done(self) -> (String, Vec<HeldItem>, Option<Node>) {
+    /// The board's document as the changes left it, the items they removed taken out of the layout with any row or
+    /// column they leave empty; and the names of its state that start again ([`Draft::restarted`]).
+    fn done(self) -> (Document, BTreeSet<Id>) {
         let layout = if self.removed.is_empty() {
             self.layout
         } else {
             self.layout
                 .and_then(|layout| layout.without_items(&self.removed))
         };
-        (self.title, self.items, layout)
+        (
+            Document {
+                title: self.title,
+                items: self.items,
+                layout,
+                state: self.state,
+            },
+            self.restarted,
+        )
     }
 
     /// The kind of the item `id`, when the draft has it or stands in for it.
@@ -626,6 +1161,16 @@ impl<'b> Draft<'b> {
             "remove items it no longer needs, with `canvas item remove` or a `remove` before this change in a patch, \
              or put the rest on a board of their own",
         ))
+    }
+
+    /// Whether the board's state, as the draft has it, declares the value that `item` shows, when it is a control, of
+    /// the control's type ([`Shows::check`]). Any other item shows none.
+    fn shows(&self, item: &HeldItem) -> Result<(), Failure> {
+        let HeldContent::Control(control) = &item.content else {
+            return Ok(());
+        };
+        let shows = control.shows();
+        shows.check(self.state.get(shows.name).map(StateValue::type_of))
     }
 
     /// Stands in for the item of a put that had a problem, as the kind it would have been, so that the changes after
@@ -728,6 +1273,105 @@ impl<'b> Draft<'b> {
         title.clone_into(&mut self.title);
         Ok(())
     }
+
+    /// Declares names of the board's state, each with its starting value, or with none declares a name no more, once
+    /// the change is checked ([`check_state_change`]): the board's state holds at most [`MAX_STATE_NAMES`] names
+    /// after it, their starting values at most
+    /// [`MAX_STATE_BYTES`](symbios_canvas_protocol::MAX_STATE_BYTES) of text together. A name the board does not
+    /// declare, declared no more, is no failure. A name it declares, declared no more or with a starting value of
+    /// another type, starts again ([`Draft::restarted`]); a name a control on the board shows cannot be declared no
+    /// more, nor given a starting value of another type than the control shows, while the control is there.
+    fn declare(&mut self, names: &BTreeMap<Id, Option<StateValue>>) -> Result<(), Failure> {
+        check_state_change(names)?;
+        for held in &self.items {
+            let HeldContent::Control(control) = &held.content else {
+                continue;
+            };
+            let shows = control.shows();
+            match names.get(shows.name) {
+                Some(None) if self.state.contains_key(shows.name) => {
+                    return Err(shown_by(&held.id, shows, None));
+                }
+                Some(Some(start)) if start.type_of() != shows.needs => {
+                    return Err(shown_by(&held.id, shows, Some(start.type_of())));
+                }
+                _ => {}
+            }
+        }
+        let added = names
+            .iter()
+            .filter(|(name, start)| start.is_some() && !self.state.contains_key(*name))
+            .count();
+        let gone = names
+            .iter()
+            .filter(|(name, start)| start.is_none() && self.state.contains_key(*name))
+            .count();
+        let after = self.state.len() + added - gone;
+        if after > MAX_STATE_NAMES {
+            return Err(Failure::new(
+                Code::TooLarge,
+                format!(
+                    "board `{}` would declare {after} names in its state, past the {MAX_STATE_NAMES} a board's state \
+                     holds",
+                    self.board
+                ),
+                "declare names no more with null in a `state` change, before the change that adds names",
+            ));
+        }
+        let declared = self
+            .state
+            .iter()
+            .filter(|(name, _)| !names.contains_key(*name))
+            .map(|(_, start)| start)
+            .chain(names.values().flatten());
+        check_state_len(
+            &format!("the starting values of board `{}` would hold", self.board),
+            declared,
+        )?;
+        for (name, start) in names {
+            let before = match start {
+                Some(start) => self.state.insert(name.clone(), start.clone()),
+                None => self.state.remove(name),
+            };
+            if before.is_some_and(|before| {
+                start
+                    .as_ref()
+                    .is_none_or(|start| start.type_of() != before.type_of())
+            }) {
+                self.restarted.insert(name.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The failure for a `state` change that declares a name no more, when `given` is `None`, or gives it a starting value
+/// of the type `given`, while the control `item` shows it as `shows` says.
+fn shown_by(item: &Id, shows: Shows<'_>, given: Option<StateType>) -> Failure {
+    let Shows { kind, name, needs } = shows;
+    let (message, hint) = match given {
+        None => (
+            format!(
+                "the change declares `{name}` no more, and the {kind} control `{item}` shows it"
+            ),
+            format!(
+                "remove the control `{item}`, or put it on another value, before this change; or keep `{name}` \
+                 declared"
+            ),
+        ),
+        Some(given) => (
+            format!(
+                "the change makes `{name}` {}, and the {kind} control `{item}` shows {}",
+                given.a_value(),
+                needs.a_value()
+            ),
+            format!(
+                "give `{name}` a starting value of the control's type, or remove the control `{item}`, or put it on \
+                 another value, before this change"
+            ),
+        ),
+    };
+    Failure::new(Code::BadDocument, message, hint)
 }
 
 /// The failure for a patch that reached its board without what the socket's thread keeps for each change, as `amiss`
@@ -740,12 +1384,55 @@ fn not_kept_for(amiss: String) -> Failure {
     )
 }
 
+/// The failure for a name a `state_set` gives that the board's document does not declare.
+fn undeclared(board: &Id, name: &Id) -> Failure {
+    Failure::new(
+        Code::NoSuchState,
+        format!("board `{board}` declares no `{name}` in its state"),
+        format!(
+            "declare it in the document's `state`, with its starting value, by `canvas board apply` or a patch's \
+             `state` change; `canvas state get {board}` lists the names the board declares"
+        ),
+    )
+}
+
+/// The failure for a value of the type `given` that a `state_set` gives the name `name`, of the type `declared`.
+fn of_another_type(name: &Id, declared: StateType, given: StateType) -> Failure {
+    let wanted = match declared {
+        StateType::Number => "a number",
+        StateType::Bool => "true or false",
+        StateType::Text => "a string",
+    };
+    Failure::new(
+        Code::BadDocument,
+        format!(
+            "`{name}` is {}, and this value is {}",
+            declared.a_value(),
+            given.a_value()
+        ),
+        format!(
+            "set `{name}` to {wanted}: a name keeps the type of the starting value its document declares, and a \
+             document that declares it with another starting value changes its type"
+        ),
+    )
+}
+
 /// The failure for a board the session does not have, though another session may.
 pub fn no_such_board(board: &Id) -> Failure {
     Failure::new(
         Code::NoSuchBoard,
         format!("the session has no board `{board}`"),
         "run `canvas board list` for the session's boards",
+    )
+}
+
+/// The failure for values of a board's state the disk could not keep.
+fn values_not_kept(board: &Id, error: &io::Error) -> Failure {
+    Failure::new(
+        Code::Io,
+        format!("the canvas could not keep the values of board `{board}` on disk: {error}"),
+        "the board and its state are as they were before the change; check that the disk has room, and the canvas's \
+         log",
     )
 }
 
@@ -769,7 +1456,9 @@ mod tests {
     use super::*;
     use crate::control::tests::TestDir;
     use serde_json::json;
-    use symbios_canvas_protocol::{Content, ImageFormat, Item, MAX_LABEL_BYTES};
+    use symbios_canvas_protocol::{
+        Content, ImageFormat, Item, MAX_LABEL_BYTES, MAX_STATE_TEXT_BYTES,
+    };
 
     fn id(name: &str) -> Id {
         Id::new(name).unwrap()
@@ -1156,18 +1845,16 @@ mod tests {
             .apply(
                 &s1,
                 &plan,
-                "The plan",
-                vec![held("a", "1"), held("b", "2")],
-                row(),
+                document("The plan", vec![held("a", "1"), held("b", "2")], row()),
+                false,
             )
             .unwrap();
         let again = boards
             .apply(
                 &s1,
                 &plan,
-                "The plan",
-                vec![held("a", "1"), held("b", "2")],
-                row(),
+                document("The plan", vec![held("a", "1"), held("b", "2")], row()),
+                false,
             )
             .unwrap();
         // The items the document does not name go; the order is the document's.
@@ -1175,27 +1862,24 @@ mod tests {
             .apply(
                 &s1,
                 &plan,
-                "The plan",
-                vec![held("c", "3"), held("a", "1")],
-                None,
+                document("The plan", vec![held("c", "3"), held("a", "1")], None),
+                false,
             )
             .unwrap();
         let reordered = boards
             .apply(
                 &s1,
                 &plan,
-                "The plan",
-                vec![held("a", "1"), held("c", "3")],
-                None,
+                document("The plan", vec![held("a", "1"), held("c", "3")], None),
+                false,
             )
             .unwrap();
         let retitled = boards
             .apply(
                 &s1,
                 &plan,
-                "Plan B",
-                vec![held("a", "1"), held("c", "3")],
-                None,
+                document("Plan B", vec![held("a", "1"), held("c", "3")], None),
+                false,
             )
             .unwrap();
 
@@ -1227,7 +1911,12 @@ mod tests {
             boards.make(&s1, &plan, "The plan").unwrap();
             boards.put_item(&s1, &plan, held("old", "x")).unwrap();
             boards
-                .apply(&s1, &plan, "The plan", vec![held("a", "1")], None)
+                .apply(
+                    &s1,
+                    &plan,
+                    document("The plan", vec![held("a", "1")], None),
+                    false,
+                )
                 .unwrap();
             boards.find(&s1, &plan).unwrap().clone()
         };
@@ -1328,9 +2017,8 @@ mod tests {
             .apply(
                 &s1,
                 &plan,
-                "The plan",
-                vec![picture("a"), held("b", "2")],
-                None,
+                document("The plan", vec![picture("a"), held("b", "2")], None),
+                false,
             )
             .unwrap();
         let changes = [
@@ -1394,9 +2082,8 @@ mod tests {
             .apply(
                 &s1,
                 &plan,
-                "The plan",
-                vec![picture("a"), held("b", "2")],
-                None,
+                document("The plan", vec![picture("a"), held("b", "2")], None),
+                false,
             )
             .unwrap();
         let changes = [
@@ -1481,7 +2168,9 @@ mod tests {
         let full = (0..MAX_BOARD_ITEMS)
             .map(|n| held(&format!("i{n}"), "x"))
             .collect();
-        boards.apply(&s1, &plan, "Full", full, None).unwrap();
+        boards
+            .apply(&s1, &plan, document("Full", full, None), false)
+            .unwrap();
         let crowded = [put("new")];
         let room = [
             Change::Remove(id("i0")),
@@ -1519,7 +2208,9 @@ mod tests {
         let full = (0..MAX_BOARD_ITEMS)
             .map(|n| held(&format!("i{n}"), "x"))
             .collect();
-        boards.apply(&s1, &plan, "Full", full, None).unwrap();
+        boards
+            .apply(&s1, &plan, document("Full", full, None), false)
+            .unwrap();
         let changes = [put("new"), put("i0")];
         let missing = || {
             Err(Failure::new(
@@ -1558,17 +2249,20 @@ mod tests {
             .apply(
                 &s1,
                 &plan,
-                "The plan",
-                vec![
-                    held("a", "1"),
-                    held("b", "2"),
-                    held("c", "3"),
-                    held("d", "4"),
-                ],
-                Some(layout(json!({"column": [
-                    {"row": [{"item": "a"}, {"item": "b"}]},
-                    {"column": [{"item": "c"}, {"item": "d"}]}
-                ]}))),
+                document(
+                    "The plan",
+                    vec![
+                        held("a", "1"),
+                        held("b", "2"),
+                        held("c", "3"),
+                        held("d", "4"),
+                    ],
+                    Some(layout(json!({"column": [
+                        {"row": [{"item": "a"}, {"item": "b"}]},
+                        {"column": [{"item": "c"}, {"item": "d"}]}
+                    ]}))),
+                ),
+                false,
             )
             .unwrap();
         let removes = [
@@ -1618,5 +2312,1152 @@ mod tests {
                 4
             )
         );
+    }
+
+    /// A document of no items that declares `state`, each name with its starting value.
+    fn stated(title: &str, state: State) -> Document {
+        Document {
+            state,
+            ..document(title, Vec::new(), None)
+        }
+    }
+
+    /// The state of `pairs`, each a name with its value.
+    fn state_of<const N: usize>(pairs: [(&str, StateValue); N]) -> State {
+        pairs
+            .into_iter()
+            .map(|(name, value)| (id(name), value))
+            .collect()
+    }
+
+    fn number(value: f64) -> StateValue {
+        StateValue::Number(value)
+    }
+
+    fn text(value: &str) -> StateValue {
+        StateValue::Text(value.to_owned())
+    }
+
+    /// Where each problem of `failure` is, with its code.
+    fn places(failure: &Failure) -> Vec<(&str, Code)> {
+        failure
+            .problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code))
+            .collect()
+    }
+
+    #[test]
+    fn an_apply_keeps_each_value_its_document_still_declares_of_its_type_and_starts_the_rest() {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        let first = || {
+            stated(
+                "Song",
+                state_of([
+                    ("bpm", number(90.0)),
+                    ("key", text("Am")),
+                    ("looped", StateValue::Bool(true)),
+                ]),
+            )
+        };
+        // `bpm` gets a new starting value of its type, `looped` one of another type; `key` goes, `swing` comes.
+        let second = || {
+            stated(
+                "Song",
+                state_of([
+                    ("bpm", number(100.0)),
+                    ("looped", text("twice")),
+                    ("swing", number(0.5)),
+                ]),
+            )
+        };
+        let values = |boards: &Boards| boards.find(&s1, &song).unwrap().values.clone();
+
+        let made = boards.apply(&s1, &song, first(), false).unwrap();
+        let started = values(&boards);
+        boards
+            .set_state(
+                &s1,
+                &song,
+                &state_of([("bpm", number(120.0)), ("key", text("C"))]),
+            )
+            .unwrap();
+        let again = boards.apply(&s1, &song, first(), false).unwrap();
+        let left_alone = values(&boards);
+        let changed = boards.apply(&s1, &song, second(), false).unwrap();
+        let followed = values(&boards);
+        boards
+            .set_state(&s1, &song, &state_of([("bpm", number(140.0))]))
+            .unwrap();
+        let reset = boards.apply(&s1, &song, second(), true).unwrap();
+        let started_again = values(&boards);
+
+        assert_eq!((made.revision, made.created), (1, true));
+        assert_eq!(
+            started,
+            first().state,
+            "a new board starts from its starting values"
+        );
+        assert_eq!((again.revision, again.changed), (1, false));
+        assert_eq!(
+            left_alone,
+            state_of([
+                ("bpm", number(120.0)),
+                ("key", text("C")),
+                ("looped", StateValue::Bool(true)),
+            ]),
+            "the same document leaves the values alone"
+        );
+        assert_eq!((changed.revision, changed.changed), (2, true));
+        assert_eq!(
+            followed,
+            state_of([
+                ("bpm", number(120.0)),
+                ("looped", text("twice")),
+                ("swing", number(0.5)),
+            ])
+        );
+        assert_eq!(
+            (reset.revision, reset.changed),
+            (2, false),
+            "starting again is no revision"
+        );
+        assert_eq!(started_again, second().state);
+        assert_eq!(
+            boards.get(&s1, &song, None).unwrap().state,
+            second().state,
+            "the board's answer gives its starting values"
+        );
+    }
+
+    #[test]
+    fn a_patch_declares_names_and_takes_them_away_by_the_same_rule_and_other_changes_leave_the_values()
+     {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        boards
+            .apply(
+                &s1,
+                &song,
+                stated("Song", state_of([("bpm", number(90.0))])),
+                false,
+            )
+            .unwrap();
+        boards
+            .set_state(&s1, &song, &state_of([("bpm", number(120.0))]))
+            .unwrap();
+        let declare = |names: Vec<(&str, Option<StateValue>)>| {
+            Change::State(
+                names
+                    .into_iter()
+                    .map(|(name, start)| (id(name), start))
+                    .collect(),
+            )
+        };
+        let mut patched = |change: Change| {
+            let changes = [change];
+            let patched = boards.patch(&s1, &song, &changes, kept(&changes)).unwrap();
+            let board = boards.find(&s1, &song).unwrap();
+            (patched.revision, patched.changed, board.values.clone())
+        };
+
+        let added = patched(declare(vec![
+            ("bpm", Some(number(100.0))),
+            ("key", Some(text("Am"))),
+        ]));
+        let gone = patched(declare(vec![("bpm", None)]));
+        let back = patched(declare(vec![("bpm", Some(number(90.0)))]));
+        let nothing = patched(declare(vec![("swing", None)]));
+        boards
+            .set_state(&s1, &song, &state_of([("bpm", number(150.0))]))
+            .unwrap();
+        boards.make(&s1, &song, "Song, v2").unwrap();
+        boards.put_item(&s1, &song, held("a", "1")).unwrap();
+        boards
+            .set_layout(&s1, &song, Some(layout(json!({"row": [{"item": "a"}]}))))
+            .unwrap();
+        boards.remove_item(&s1, &song, &id("a")).unwrap();
+
+        assert_eq!(
+            added,
+            (
+                2,
+                true,
+                state_of([("bpm", number(120.0)), ("key", text("Am"))])
+            )
+        );
+        assert_eq!(gone, (3, true, state_of([("key", text("Am"))])));
+        assert_eq!(
+            back,
+            (
+                4,
+                true,
+                state_of([("bpm", number(90.0)), ("key", text("Am"))])
+            ),
+            "a name declared again starts again"
+        );
+        assert_eq!(
+            (nothing.0, nothing.1),
+            (4, false),
+            "a name the board does not declare, declared no more, changes nothing"
+        );
+        let board = boards.find(&s1, &song).unwrap();
+        assert_eq!(
+            (board.revision, &board.values),
+            (8, &state_of([("bpm", number(150.0)), ("key", text("Am"))])),
+            "a title, an item and a layout leave the values as they are"
+        );
+    }
+
+    #[test]
+    fn a_patch_that_would_declare_more_names_than_a_board_holds_is_refused_at_its_change() {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        let full: State = (0..MAX_STATE_NAMES)
+            .map(|n| (id(&format!("n{n}")), number(0.0)))
+            .collect();
+        boards
+            .apply(&s1, &song, stated("Song", full), false)
+            .unwrap();
+        let one_more = [Change::State(
+            [(id("more"), Some(number(1.0)))].into_iter().collect(),
+        )];
+        let in_place = [Change::State(
+            [(id("n0"), None), (id("more"), Some(number(1.0)))]
+                .into_iter()
+                .collect(),
+        )];
+
+        let refused = boards
+            .patch(&s1, &song, &one_more, kept(&one_more))
+            .unwrap_err();
+        let swapped = boards
+            .patch(&s1, &song, &in_place, kept(&in_place))
+            .unwrap();
+
+        assert_eq!(places(&refused), [("changes[0]", Code::TooLarge)]);
+        assert!(
+            refused.problems[0]
+                .message
+                .contains("would declare 1001 names"),
+            "{}",
+            refused.problems[0].message
+        );
+        assert_eq!((swapped.revision, swapped.changed), (2, true));
+        let board = boards.find(&s1, &song).unwrap();
+        assert_eq!(board.state.len(), MAX_STATE_NAMES);
+        assert_eq!(board.values.get(&id("more")), Some(&number(1.0)));
+    }
+
+    #[test]
+    fn values_are_set_together_or_not_at_all_each_of_its_names_type_and_make_no_revision() {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        boards
+            .apply(
+                &s1,
+                &song,
+                stated(
+                    "Song",
+                    state_of([("bpm", number(90.0)), ("key", text("Am"))]),
+                ),
+                false,
+            )
+            .unwrap();
+
+        let set = boards
+            .set_state(
+                &s1,
+                &song,
+                &state_of([("bpm", number(120.0)), ("key", text("C"))]),
+            )
+            .unwrap();
+        let same = boards
+            .set_state(&s1, &song, &state_of([("bpm", number(120.0))]))
+            .unwrap();
+        let refused = boards
+            .set_state(
+                &s1,
+                &song,
+                &state_of([
+                    ("bpm", text("fast")),
+                    ("key", text("D")),
+                    ("tempo", number(1.0)),
+                ]),
+            )
+            .unwrap_err();
+        let too_long = boards
+            .set_state(
+                &s1,
+                &song,
+                &state_of([("key", text(&"x".repeat(MAX_STATE_TEXT_BYTES + 1)))]),
+            )
+            .unwrap_err();
+        let elsewhere = boards
+            .set_state(&id("s2"), &song, &state_of([("bpm", number(1.0))]))
+            .unwrap_err();
+
+        let written = |changed| StateWritten {
+            board: song.clone(),
+            changed,
+        };
+        assert_eq!(set, written(true));
+        assert_eq!(
+            same,
+            written(false),
+            "values set to what they are change nothing"
+        );
+        assert_eq!(refused.code, Code::BadDocument);
+        assert_eq!(
+            places(&refused),
+            [
+                ("values.bpm", Code::BadDocument),
+                ("values.tempo", Code::NoSuchState)
+            ]
+        );
+        assert_eq!(
+            refused.problems[0].message,
+            "`bpm` is a number, and this value is text"
+        );
+        assert!(
+            refused.problems[1].hint.contains("canvas board apply"),
+            "{}",
+            refused.problems[1].hint
+        );
+        assert_eq!(places(&too_long), [("values.key", Code::TooLarge)]);
+        assert_eq!(elsewhere.code, Code::NoSuchBoard);
+        let board = boards.find(&s1, &song).unwrap();
+        assert_eq!(
+            (board.revision, &board.values),
+            (1, &state_of([("bpm", number(120.0)), ("key", text("C"))])),
+            "values with problems change nothing, and values make no revision"
+        );
+    }
+
+    #[test]
+    fn state_get_gives_every_value_or_those_asked_for_and_names_each_name_the_board_does_not_declare()
+     {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        let declared = state_of([
+            ("bpm", number(90.0)),
+            ("key", text("Am")),
+            ("looped", StateValue::Bool(false)),
+        ]);
+        boards
+            .apply(&s1, &song, stated("Song", declared.clone()), false)
+            .unwrap();
+        boards.make(&s1, &id("plain"), "Plain").unwrap();
+
+        let every = boards.state(&s1, &song, &[]).unwrap();
+        let asked = boards
+            .state(&s1, &song, &[id("key"), id("bpm"), id("key")])
+            .unwrap();
+        let one = boards
+            .state(&s1, &song, &[id("bpm"), id("tempo")])
+            .unwrap_err();
+        let many = boards
+            .state(
+                &s1,
+                &song,
+                &[id("tempo"), id("bpm"), id("mode"), id("tempo")],
+            )
+            .unwrap_err();
+        let none = boards.state(&s1, &id("plain"), &[]).unwrap();
+        let elsewhere = boards.state(&id("s2"), &song, &[]).unwrap_err();
+
+        assert_eq!(
+            every,
+            StateRead {
+                board: song.clone(),
+                state: declared
+            }
+        );
+        assert_eq!(
+            asked.state,
+            state_of([("bpm", number(90.0)), ("key", text("Am"))])
+        );
+        assert_eq!(one.code, Code::NoSuchState);
+        assert_eq!(one.message, "board `song` declares no `tempo` in its state");
+        assert_eq!(
+            many.message,
+            "board `song` declares none of `tempo`, `mode` in its state"
+        );
+        assert!(many.hint.contains("canvas state get song"), "{}", many.hint);
+        assert!(
+            none.state.is_empty(),
+            "a board that declares no state has no values"
+        );
+        assert_eq!(elsewhere.code, Code::NoSuchBoard);
+    }
+
+    #[test]
+    fn the_values_are_kept_beside_the_revisions_and_come_back_for_the_names_the_latest_revision_declares()
+     {
+        let dir = TestDir::new("boards-values");
+        let path = dir.join("boards");
+        let (s1, song) = (id("s1"), id("song"));
+        let open = || Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let file = path.join("s1").join("song").join("state.json");
+        let declared = state_of([("bpm", number(90.0)), ("key", text("Am"))]);
+        let at_first = {
+            let mut boards = open();
+            boards
+                .apply(&s1, &song, stated("Song", declared.clone()), false)
+                .unwrap();
+            let at_first = file.exists();
+            boards
+                .set_state(&s1, &song, &state_of([("bpm", number(120.0))]))
+                .unwrap();
+            assert!(file.exists());
+            // Values set to what they are, and the same document again, write nothing.
+            fs::remove_file(&file).unwrap();
+            boards
+                .set_state(&s1, &song, &state_of([("bpm", number(120.0))]))
+                .unwrap();
+            boards
+                .apply(&s1, &song, stated("Song", declared.clone()), false)
+                .unwrap();
+            assert!(!file.exists());
+            boards
+                .set_state(&s1, &song, &state_of([("key", text("C"))]))
+                .unwrap();
+            at_first
+        };
+
+        let back = open().find(&s1, &song).unwrap().values.clone();
+        // Values that a later revision does not declare, or not with their type, give way to its starting values.
+        let written = json!({"session": "s1", "board": "song", "values": {"bpm": "fast", "key": "D", "gone": 1}});
+        fs::write(&file, written.to_string()).unwrap();
+        let followed = open().find(&s1, &song).unwrap().values.clone();
+        fs::write(&file, b"{\"values\": ").unwrap();
+        let mut boards = open();
+        let unread = boards.find(&s1, &song).unwrap().values.clone();
+        boards
+            .apply(
+                &s1,
+                &song,
+                stated("Song", state_of([("bpm", number(60.0))])),
+                false,
+            )
+            .unwrap();
+        let first = boards.get(&s1, &song, Some(1)).unwrap();
+        boards
+            .set_state(&s1, &song, &state_of([("bpm", number(70.0))]))
+            .unwrap();
+        boards.remove(&s1, &song).unwrap();
+        boards
+            .apply(&s1, &song, stated("Song", declared.clone()), false)
+            .unwrap();
+        // One canvas at a time keeps a data directory.
+        drop(boards);
+        let remade = open().find(&s1, &song).unwrap().values.clone();
+
+        assert!(
+            !at_first,
+            "a board at its starting values needs no file for them"
+        );
+        assert_eq!(back, state_of([("bpm", number(120.0)), ("key", text("C"))]));
+        assert_eq!(
+            followed,
+            state_of([("bpm", number(90.0)), ("key", text("D"))])
+        );
+        assert_eq!(
+            unread, declared,
+            "values that do not read give way to the starting values"
+        );
+        assert_eq!(
+            first.state, declared,
+            "a revision keeps its starting values"
+        );
+        assert_eq!(
+            remade, declared,
+            "a board made again starts anew, its old values gone with it"
+        );
+    }
+
+    #[test]
+    fn values_the_disk_cannot_keep_change_nothing_or_wait_behind_a_kept_revision_for_a_later_frame()
+    {
+        let dir = TestDir::new("boards-values-full");
+        let path = dir.join("boards");
+        let (s1, song) = (id("s1"), id("song"));
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let declared = state_of([("bpm", number(90.0)), ("key", text("Am"))]);
+        boards
+            .apply(&s1, &song, stated("Song", declared.clone()), false)
+            .unwrap();
+        // A directory where the values' file belongs: revisions can still be written, and values cannot.
+        let file = path.join("s1").join("song").join("state.json");
+        fs::create_dir(&file).unwrap();
+
+        let refused = boards
+            .set_state(&s1, &song, &state_of([("bpm", number(120.0))]))
+            .unwrap_err();
+        let unchanged = boards.find(&s1, &song).unwrap().values.clone();
+        let applied = boards
+            .apply(
+                &s1,
+                &song,
+                stated("Song", state_of([("bpm", number(90.0))])),
+                false,
+            )
+            .unwrap();
+        let waiting = boards.has_unsaved();
+        fs::remove_dir(&file).unwrap();
+        let now = Instant::now();
+        boards.save_values(now);
+        let too_soon = file.exists();
+        boards.save_values(now + RETRY_AFTER);
+
+        assert_eq!(refused.code, Code::Io);
+        assert!(
+            refused.message.contains("values of board `song`"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(unchanged, declared);
+        assert_eq!((applied.revision, applied.changed), (2, true));
+        assert!(waiting, "the revision is kept, and its values wait");
+        assert!(!too_soon, "a disk that failed is not tried again at once");
+        assert!(file.is_file() && !boards.has_unsaved());
+        // One canvas at a time keeps a data directory.
+        drop(boards);
+        let back = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        assert_eq!(
+            back.find(&s1, &song).unwrap().values,
+            state_of([("bpm", number(90.0))])
+        );
+    }
+
+    #[test]
+    fn a_name_a_patch_declares_no_more_or_gives_another_type_starts_again_though_a_later_change_declares_it_as_it_was()
+     {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        let declared = state_of([("bpm", number(90.0)), ("key", text("Am"))]);
+        boards
+            .apply(&s1, &song, stated("Song", declared), false)
+            .unwrap();
+        let set = |boards: &mut Boards| {
+            boards
+                .set_state(
+                    &s1,
+                    &song,
+                    &state_of([("bpm", number(120.0)), ("key", text("C"))]),
+                )
+                .unwrap();
+        };
+        let declare = |name: &str, start: Option<StateValue>| {
+            Change::State([(id(name), start)].into_iter().collect())
+        };
+        let patched = |boards: &mut Boards, changes: &[Change]| {
+            let patched = boards.patch(&s1, &song, changes, kept(changes)).unwrap();
+            let board = boards.find(&s1, &song).unwrap();
+            (patched.revision, patched.changed, board.values.clone())
+        };
+
+        set(&mut boards);
+        let dropped = patched(
+            &mut boards,
+            &[declare("bpm", None), declare("bpm", Some(number(90.0)))],
+        );
+        set(&mut boards);
+        let retyped = patched(
+            &mut boards,
+            &[
+                declare("bpm", Some(text("fast"))),
+                declare("bpm", Some(number(90.0))),
+            ],
+        );
+        set(&mut boards);
+        let moved = patched(
+            &mut boards,
+            &[declare("bpm", None), declare("bpm", Some(number(100.0)))],
+        );
+
+        let started = |bpm| state_of([("bpm", number(bpm)), ("key", text("C"))]);
+        assert_eq!(
+            dropped,
+            (1, false, started(90.0)),
+            "the document comes out as it was: the value starts again, and no revision is made"
+        );
+        assert_eq!(retyped, (1, false, started(90.0)));
+        assert_eq!(
+            moved,
+            (2, true, started(100.0)),
+            "a new starting value of the same type, after the name went, starts it again"
+        );
+    }
+
+    /// The state of `count` names `t00`, `t01` and on, each holding a text of `len` bytes.
+    fn texts(count: usize, len: usize) -> State {
+        (0..count)
+            .map(|n| (id(&format!("t{n:02}")), text(&"w".repeat(len))))
+            .collect()
+    }
+
+    #[test]
+    fn a_boards_starting_values_and_its_values_hold_at_most_a_mebibyte_of_text_each() {
+        use symbios_canvas_protocol::MAX_STATE_BYTES;
+
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        let full = MAX_STATE_BYTES / MAX_STATE_TEXT_BYTES;
+        // One byte short of the cap in starting values, every name a text but `bpm`.
+        let mut declared = texts(full - 1, MAX_STATE_TEXT_BYTES);
+        declared.insert(id("last"), text(&"w".repeat(MAX_STATE_TEXT_BYTES - 1)));
+        declared.insert(id("bpm"), number(90.0));
+        boards
+            .apply(&s1, &song, stated("Song", declared.clone()), false)
+            .unwrap();
+        let declare = |name: &str, start: &str| {
+            Change::State([(id(name), Some(text(start)))].into_iter().collect())
+        };
+        let at_the_cap = [declare("one", "w")];
+        let past = [
+            Change::Title("Song, v2".into()),
+            declare("two", "w"),
+            Change::State([(id("two"), None)].into_iter().collect()),
+        ];
+        let in_place = [
+            Change::State([(id("last"), None)].into_iter().collect()),
+            declare("two", &"w".repeat(MAX_STATE_TEXT_BYTES - 1)),
+        ];
+
+        let patched = boards
+            .patch(&s1, &song, &at_the_cap, kept(&at_the_cap))
+            .unwrap();
+        let refused = boards.patch(&s1, &song, &past, kept(&past)).unwrap_err();
+        let swapped = boards
+            .patch(&s1, &song, &in_place, kept(&in_place))
+            .unwrap();
+
+        assert_eq!((patched.revision, patched.changed), (2, true));
+        assert_eq!(places(&refused), [("changes[1]", Code::TooLarge)]);
+        assert_eq!(
+            refused.problems[0].message,
+            format!(
+                "the starting values of board `song` would hold {} bytes of text together, past the cap of \
+                 {MAX_STATE_BYTES} for a board's state",
+                MAX_STATE_BYTES + 1
+            )
+        );
+        assert_eq!(swapped.revision, 3, "a name taken away first makes room");
+
+        // The values: the starting values of a board of short texts, set to the cap and one byte past it.
+        let short = texts(full, 0)
+            .into_iter()
+            .chain([(id("more"), text(""))])
+            .collect();
+        boards
+            .apply(&s1, &id("mix"), stated("Mix", short), false)
+            .unwrap();
+        let set_full = boards
+            .set_state(&s1, &id("mix"), &texts(full, MAX_STATE_TEXT_BYTES))
+            .unwrap();
+        let set_past = boards
+            .set_state(&s1, &id("mix"), &state_of([("more", text("w"))]))
+            .unwrap_err();
+        // A document that declares one more text keeps the values there, which would pass the cap with its own.
+        let mut more = texts(full, 0);
+        more.insert(id("more"), text(""));
+        more.insert(id("new"), text("w"));
+        let kept_past = boards
+            .apply(&s1, &id("mix"), stated("Mix", more.clone()), false)
+            .unwrap_err();
+        let started = boards
+            .apply(&s1, &id("mix"), stated("Mix", more), true)
+            .unwrap();
+
+        assert!(set_full.changed);
+        assert_eq!(set_past.code, Code::BadDocument);
+        assert_eq!(places(&set_past), [("values", Code::TooLarge)]);
+        assert!(
+            set_past.problems[0]
+                .message
+                .starts_with("the values of board `mix` would hold"),
+            "{}",
+            set_past.problems[0].message
+        );
+        assert_eq!(kept_past.code, Code::TooLarge);
+        assert!(
+            kept_past.hint.contains("--reset-state"),
+            "{}",
+            kept_past.hint
+        );
+        assert_eq!((started.revision, started.changed), (2, true));
+        let mix = boards.find(&s1, &id("mix")).unwrap();
+        assert_eq!(mix.values.get(&id("new")), Some(&text("w")));
+        assert_eq!(mix.values.get(&id("t00")), Some(&text("")));
+    }
+
+    #[test]
+    fn values_the_disk_cannot_write_beside_their_place_change_nothing_and_fail_the_change() {
+        let dir = TestDir::new("boards-values-unwritten");
+        let path = dir.join("boards");
+        let (s1, song) = (id("s1"), id("song"));
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let declared = state_of([("bpm", number(90.0))]);
+        boards
+            .apply(&s1, &song, stated("Song", declared.clone()), false)
+            .unwrap();
+        // A file where the board's directory belongs: nothing can be written there.
+        let board_dir = path.join("s1").join("song");
+        fs::remove_dir_all(&board_dir).unwrap();
+        fs::write(&board_dir, b"in the way").unwrap();
+
+        let refused = boards
+            .apply(
+                &s1,
+                &song,
+                stated("Song", state_of([("bpm", text("fast"))])),
+                false,
+            )
+            .unwrap_err();
+
+        assert_eq!(refused.code, Code::Io);
+        assert!(
+            refused.message.contains("the values of board `song`"),
+            "the values are written first: {}",
+            refused.message
+        );
+        let board = boards.find(&s1, &song).unwrap();
+        assert_eq!(
+            (board.revision, &board.state, &board.values, board.unsaved),
+            (1, &declared, &declared, false),
+            "the board is as it was"
+        );
+    }
+
+    /// The names of the files in `dir`.
+    fn files_in(dir: &std::path::Path) -> BTreeSet<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_revision_the_disk_cannot_keep_leaves_the_values_on_disk_as_they_were() {
+        let dir = TestDir::new("boards-values-revision");
+        let path = dir.join("boards");
+        let (s1, song) = (id("s1"), id("song"));
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        boards
+            .apply(
+                &s1,
+                &song,
+                stated("Song", state_of([("bpm", number(90.0))])),
+                false,
+            )
+            .unwrap();
+        boards
+            .set_state(&s1, &song, &state_of([("bpm", number(120.0))]))
+            .unwrap();
+        let board_dir = path.join("s1").join("song");
+        let file = board_dir.join("state.json");
+        let before = fs::read(&file).unwrap();
+        // A directory where revision 2 belongs: the values can be written beside their place, and the revision not.
+        fs::create_dir(board_dir.join("2.json")).unwrap();
+
+        let refused = boards
+            .apply(
+                &s1,
+                &song,
+                stated("Song", state_of([("bpm", text("fast"))])),
+                false,
+            )
+            .unwrap_err();
+
+        assert_eq!(refused.code, Code::Io);
+        assert!(
+            refused.message.contains("revision 2 of board `song`"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            before,
+            "the values file is untouched"
+        );
+        assert_eq!(
+            files_in(&board_dir),
+            BTreeSet::from([
+                "1.json".to_owned(),
+                "2.json".to_owned(),
+                "state.json".to_owned()
+            ]),
+            "the values written beside their place are gone"
+        );
+        let board = boards.find(&s1, &song).unwrap();
+        assert_eq!(
+            (board.revision, &board.values),
+            (1, &state_of([("bpm", number(120.0))]))
+        );
+    }
+
+    #[test]
+    fn values_that_wait_wake_the_canvas_to_be_tried_again_and_are_written_when_it_ends() {
+        use std::sync::mpsc;
+
+        use bevy::prelude::{App, Last};
+
+        let dir = TestDir::new("boards-values-exit");
+        let path = dir.join("boards");
+        let (s1, song) = (id("s1"), id("song"));
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        boards
+            .apply(
+                &s1,
+                &song,
+                stated("Song", state_of([("bpm", number(90.0))])),
+                false,
+            )
+            .unwrap();
+        // A directory where the values' file belongs: the values are written beside it, and not moved there.
+        let file = path.join("s1").join("song").join("state.json");
+        fs::create_dir(&file).unwrap();
+        let changed = state_of([("bpm", number(90.0)), ("key", text("Am"))]);
+        let applied = boards
+            .apply(&s1, &song, stated("Song", changed.clone()), false)
+            .unwrap();
+        assert_eq!((applied.revision, applied.changed), (2, true));
+        assert!(
+            boards.has_unsaved(),
+            "the revision is kept, and its values wait"
+        );
+        let (wake, wakes) = mpsc::channel();
+        let mut app = App::new();
+        app.insert_resource(boards)
+            .insert_resource(Waker::Headless(wake))
+            .add_systems(Last, keep_values);
+
+        let started = Instant::now();
+        app.update();
+        let woken = wakes.recv_timeout(Duration::from_secs(10));
+        let waited = started.elapsed();
+        // Tried again, it fails again, and waits once more; the canvas ends before that.
+        app.update();
+        fs::remove_dir(&file).unwrap();
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+
+        assert!(woken.is_ok(), "an idle canvas is woken for the try");
+        assert!(waited >= RETRY_AFTER / 2, "not at once: {waited:?}");
+        let boards = app.world().resource::<Boards>();
+        assert!(file.is_file() && !boards.has_unsaved());
+        drop(app);
+        let back = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        assert_eq!(back.find(&s1, &song).unwrap().values, changed);
+    }
+
+    /// An item that is the control `wire` describes, as the board holds it.
+    fn control(item: &str, wire: serde_json::Value) -> HeldItem {
+        HeldItem {
+            id: id(item),
+            title: None,
+            caption: None,
+            content: serde_json::from_value(wire).unwrap(),
+        }
+    }
+
+    /// A patch's put of the control `wire` describes, with what the socket's thread keeps for it.
+    fn put_control(
+        item: &str,
+        wire: serde_json::Value,
+    ) -> (Change, Result<Option<HeldItem>, Failure>) {
+        let put = Change::Put(Item {
+            id: id(item),
+            title: None,
+            caption: None,
+            content: serde_json::from_value(wire.clone()).unwrap(),
+        });
+        (put, Ok(Some(control(item, wire))))
+    }
+
+    /// A patch's `state` change of `names`, each with its starting value or with none.
+    fn declare<const N: usize>(
+        names: [(&str, Option<StateValue>); N],
+    ) -> (Change, Result<Option<HeldItem>, Failure>) {
+        let names = names
+            .into_iter()
+            .map(|(name, start)| (id(name), start))
+            .collect();
+        (Change::State(names), Ok(None))
+    }
+
+    #[test]
+    fn a_control_put_on_a_board_shows_a_value_its_state_declares_of_its_type() {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        boards
+            .apply(
+                &s1,
+                &song,
+                stated(
+                    "Song",
+                    state_of([("bpm", number(90.0)), ("key", text("Am"))]),
+                ),
+                false,
+            )
+            .unwrap();
+
+        let undeclared = boards
+            .put_item(
+                &s1,
+                &song,
+                control(
+                    "go",
+                    json!({"kind": "button", "label": "Go", "value": "presses"}),
+                ),
+            )
+            .unwrap_err();
+        let retyped = boards
+            .put_item(
+                &s1,
+                &song,
+                control("loop", json!({"kind": "toggle", "value": "key"})),
+            )
+            .unwrap_err();
+        let numbers = boards
+            .put_item(
+                &s1,
+                &song,
+                control(
+                    "pick",
+                    json!({"kind": "choice", "value": "key", "options": [1, 2]}),
+                ),
+            )
+            .unwrap_err();
+        let picked = boards
+            .put_item(
+                &s1,
+                &song,
+                control(
+                    "pick",
+                    json!({"kind": "choice", "value": "key", "options": ["Am", "C"]}),
+                ),
+            )
+            .unwrap();
+
+        assert_eq!(undeclared.code, Code::BadDocument);
+        assert_eq!(
+            places(&undeclared),
+            [("item.content.value", Code::NoSuchState)]
+        );
+        assert_eq!(undeclared.problems[0].item, Some(id("go")));
+        assert_eq!(
+            places(&retyped),
+            [("item.content.value", Code::BadDocument)]
+        );
+        assert_eq!(
+            retyped.problems[0].message,
+            "the toggle control shows `key`, which is text, and a toggle control shows true or false"
+        );
+        assert!(
+            numbers.problems[0]
+                .message
+                .ends_with("this choice shows a number, as its options are"),
+            "{}",
+            numbers.problems[0].message
+        );
+        assert_eq!((picked.revision, picked.replaced), (2, false));
+        assert_eq!(boards.find(&s1, &song).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn a_patch_may_declare_a_name_and_put_a_control_on_it_and_no_change_takes_away_a_name_a_control_shows()
+     {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        boards.make(&s1, &song, "Song").unwrap();
+        let tempo = || {
+            put_control(
+                "tempo",
+                json!({"kind": "slider", "value": "bpm", "min": 40, "max": 200}),
+            )
+        };
+        let mut patch = |changes: Vec<(Change, Result<Option<HeldItem>, Failure>)>| {
+            let (changes, kept): (Vec<Change>, Vec<_>) = changes.into_iter().unzip();
+            boards.patch(&s1, &song, &changes, kept)
+        };
+
+        let declared_and_put =
+            patch(vec![declare([("bpm", Some(number(90.0)))]), tempo()]).unwrap();
+        let taken_away = patch(vec![declare([("bpm", None)])]).unwrap_err();
+        let retyped = patch(vec![declare([("bpm", Some(text("fast")))])]).unwrap_err();
+        // A put before the change that declares its value is a problem; the same put after it is not.
+        let early = patch(vec![
+            put_control(
+                "go",
+                json!({"kind": "button", "label": "Go", "value": "presses"}),
+            ),
+            declare([("presses", Some(number(0.0)))]),
+            put_control(
+                "go",
+                json!({"kind": "button", "label": "Go", "value": "presses"}),
+            ),
+        ])
+        .unwrap_err();
+        let removed_first = patch(vec![
+            (Change::Remove(id("tempo")), Ok(None)),
+            declare([("bpm", None)]),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            (declared_and_put.revision, declared_and_put.changed),
+            (2, true)
+        );
+        assert_eq!(places(&taken_away), [("changes[0]", Code::BadDocument)]);
+        assert_eq!(
+            taken_away.problems[0].message,
+            "the change declares `bpm` no more, and the slider control `tempo` shows it"
+        );
+        assert_eq!(places(&retyped), [("changes[0]", Code::BadDocument)]);
+        assert_eq!(
+            retyped.problems[0].message,
+            "the change makes `bpm` text, and the slider control `tempo` shows a number"
+        );
+        assert_eq!(places(&early), [("changes[0]", Code::NoSuchState)]);
+        assert_eq!(early.problems[0].item, Some(id("go")));
+        assert_eq!((removed_first.revision, removed_first.changed), (3, true));
+        let board = boards.find(&s1, &song).unwrap();
+        assert!(board.items.is_empty() && board.state.is_empty());
+    }
+
+    #[test]
+    fn the_persons_changes_make_no_revision_and_are_written_at_most_four_times_a_second() {
+        let dir = TestDir::new("boards-values-person");
+        let path = dir.join("boards");
+        let (s1, song) = (id("s1"), id("song"));
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        boards
+            .apply(
+                &s1,
+                &song,
+                stated("Song", state_of([("bpm", number(90.0))])),
+                false,
+            )
+            .unwrap();
+        let file = path.join("s1").join("song").join("state.json");
+        let on_disk = || -> Option<State> {
+            let written: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).ok()?).unwrap();
+            Some(serde_json::from_value(written["values"].clone()).unwrap())
+        };
+        let bpm = |value: f64| state_of([("bpm", number(value))]);
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+
+        let changed = boards
+            .operate(Source::Person, &s1, &song, &bpm(100.0))
+            .unwrap();
+        let again = boards
+            .operate(Source::StandIn, &s1, &song, &bpm(100.0))
+            .unwrap();
+        let undeclared = boards
+            .operate(
+                Source::Person,
+                &s1,
+                &song,
+                &state_of([("tempo", number(1.0))]),
+            )
+            .unwrap_err();
+        let before = on_disk();
+        boards.save_values(at(0));
+        let first = on_disk();
+        boards
+            .operate(Source::Person, &s1, &song, &bpm(110.0))
+            .unwrap();
+        boards.save_values(at(100));
+        boards
+            .operate(Source::Person, &s1, &song, &bpm(120.0))
+            .unwrap();
+        boards.save_values(at(200));
+        let held = (on_disk(), boards.due());
+        boards.save_values(at(250));
+        let due = (on_disk(), boards.has_unsaved(), boards.due());
+        boards
+            .operate(Source::Person, &s1, &song, &bpm(130.0))
+            .unwrap();
+        boards.save_at_exit();
+
+        assert!(changed && !again);
+        assert_eq!(places(&undeclared), [("values.tempo", Code::NoSuchState)]);
+        let board = boards.find(&s1, &song).unwrap();
+        assert_eq!(board.revision, 1, "a change by the person is no revision");
+        assert_eq!(
+            before, None,
+            "a change writes nothing itself, and the starting values need no file"
+        );
+        assert_eq!(first, Some(bpm(100.0)));
+        assert_eq!(held, (Some(bpm(100.0)), Some(at(250))));
+        assert_eq!(due, (Some(bpm(120.0)), false, None));
+        assert_eq!(
+            on_disk(),
+            Some(bpm(130.0)),
+            "the canvas's end writes the last change"
+        );
+    }
+
+    #[test]
+    fn the_persons_changes_held_back_wake_the_canvas_when_they_are_due() {
+        use std::sync::mpsc;
+
+        use bevy::prelude::{App, Last};
+
+        let dir = TestDir::new("boards-values-person-wake");
+        let path = dir.join("boards");
+        let (s1, song) = (id("s1"), id("song"));
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        boards
+            .apply(
+                &s1,
+                &song,
+                stated("Song", state_of([("bpm", number(90.0))])),
+                false,
+            )
+            .unwrap();
+        let (wake, wakes) = mpsc::channel();
+        let mut app = App::new();
+        app.insert_resource(boards)
+            .insert_resource(Waker::Headless(wake))
+            .add_systems(Last, keep_values);
+        let set = |app: &mut App, value: f64| {
+            app.world_mut()
+                .resource_mut::<Boards>()
+                .operate(
+                    Source::Person,
+                    &s1,
+                    &song,
+                    &state_of([("bpm", number(value))]),
+                )
+                .unwrap();
+            app.update();
+        };
+
+        set(&mut app, 100.0);
+        let written = app.world().resource::<Boards>().has_unsaved();
+        let started = Instant::now();
+        set(&mut app, 110.0);
+        let held = app.world().resource::<Boards>().has_unsaved();
+        let woken = wakes.recv_timeout(Duration::from_secs(10));
+        let waited = started.elapsed();
+        app.update();
+
+        assert!(
+            !written,
+            "the first change is written at the end of its frame"
+        );
+        assert!(held, "the next, within a quarter of a second, waits");
+        assert!(woken.is_ok(), "an idle canvas is woken when it is due");
+        assert!(waited >= WRITE_EVERY / 2, "not at once: {waited:?}");
+        assert!(!app.world().resource::<Boards>().has_unsaved());
+        let file = path.join("s1").join("song").join("state.json");
+        let kept: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(kept["values"], json!({"bpm": 110}));
     }
 }

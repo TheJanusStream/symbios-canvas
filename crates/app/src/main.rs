@@ -3,22 +3,25 @@
 //!
 //! One window that draws a frame only on the person's input, a window event or a call on its control socket
 //! ([`control`]), never asks for the keyboard focus, and remembers its size. Each board gets a tab, marked while an
-//! agent has changed it since the person last looked. The boards, their items and their revisions are kept in the
-//! canvas's data directory, and come back when it starts again. It speaks the protocol of
+//! agent has changed it since the person last looked. The boards, their items, their revisions and the values of
+//! their state are kept in the canvas's data directory, and come back when it starts again. It speaks the protocol of
 //! `symbios-canvas-protocol`.
 //!
 //! With `CANVAS_HEADLESS=1` in its environment it runs without a window, for tests: it answers on its socket, draws
 //! nothing, and sleeps between calls as the window does. With `CANVAS_HEADLESS=render` it runs without a window too,
 //! but renders off screen and so takes snapshots, for tests that look at pixels: on a GPU, or on a software renderer
-//! such as Mesa's lavapipe where there is none ([`Mode`]).
+//! such as Mesa's lavapipe where there is none ([`Mode`]). Either takes input in the person's place, the stand-in
+//! ([`stand_in`]), which the canvas with a window refuses.
 
 mod boards;
 mod control;
+mod controls;
 mod items;
 mod markdown;
 mod persist;
 mod shown;
 mod snapshot;
+mod stand_in;
 mod store;
 mod tabs;
 mod ui;
@@ -71,7 +74,11 @@ fn main() -> AppExit {
         Err(message) => return refuse(&message),
     };
     let mut app = App::new();
-    let waker = match mode(env) {
+    let mode = mode(env);
+    if mode.takes_stand_in() {
+        app.init_resource::<stand_in::StandIn>();
+    }
+    let waker = match mode {
         Mode::Window => match with_window(&mut app, env, &store) {
             Ok(waker) => waker,
             Err(message) => return refuse(&message),
@@ -89,11 +96,14 @@ fn main() -> AppExit {
         tabs.restore(&board.session, &board.id, &board.title, board.revision);
     }
     info!("{} boards kept from the last run", boards.count());
-    // The boards, their tabs and the store of what they show, which calls change in either mode.
+    // The boards, their tabs and the store of what they show, which calls change in either mode; and the values of
+    // the boards' state that wait to be kept on disk, written at the end of a frame, and in the app's last frame
+    // after Bevy's exit systems, which end the app when its window closes.
     app.insert_resource(boards)
         .insert_resource(tabs)
         .insert_resource(store.clone())
-        .insert_resource(waker.clone());
+        .insert_resource(waker.clone())
+        .add_systems(Last, boards::keep_values.after(ExitSystems));
     let connections = match control::serve(&mut app, &socket, listener, waker, store) {
         Ok(connections) => connections,
         Err(message) => return refuse(&message),
@@ -125,6 +135,17 @@ enum Mode {
     /// Without a window, rendering off screen so that it takes snapshots, for tests that look at pixels:
     /// `CANVAS_HEADLESS=render`.
     Rendering,
+}
+
+impl Mode {
+    /// Whether a canvas of the mode takes input in the person's place, the stand-in: only one started for tests, as
+    /// the person's input is the person's.
+    fn takes_stand_in(self) -> bool {
+        match self {
+            Self::Window => false,
+            Self::Headless | Self::Rendering => true,
+        }
+    }
 }
 
 /// The mode `CANVAS_HEADLESS` asks for.
@@ -301,5 +322,25 @@ fn say_frames(mut exits: MessageReader<AppExit>, frames: Res<Frames>) {
             frames.drawn,
             frames.since.elapsed().as_secs_f64()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_canvas_started_for_tests_takes_stand_in_input() {
+        let with = |value: &'static str| {
+            move |name: &str| (name == "CANVAS_HEADLESS").then(|| OsString::from(value))
+        };
+        assert_eq!(mode(|_| None), Mode::Window);
+        assert_eq!(mode(with("1")), Mode::Headless);
+        assert_eq!(mode(with("render")), Mode::Rendering);
+        assert_eq!(mode(with("yes")), Mode::Window);
+        assert_eq!(mode(with("")), Mode::Window);
+        assert!(!Mode::Window.takes_stand_in());
+        assert!(Mode::Headless.takes_stand_in());
+        assert!(Mode::Rendering.takes_stand_in());
     }
 }

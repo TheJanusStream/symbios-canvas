@@ -9,8 +9,8 @@ use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 use image::{DynamicImage, ImageReader, Limits};
 use symbios_canvas_protocol::{
     Change, Code, Content, ContentHash, Failure, HeldContent, HeldItem, ImageFormat, Item, Kind,
-    MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node, document_problems,
-    read_table,
+    MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node, State,
+    control_problems, document_problems, read_table, state_problems,
 };
 
 use crate::store::Store;
@@ -95,7 +95,9 @@ impl ReadBack {
 }
 
 /// Keeps an item's content in the store, and answers the item as the board will hold it. A content the item names
-/// by its hash, the store holds already: it is read back and checked as its kind ([`from_store`]).
+/// by its hash, the store holds already: it is read back and checked as its kind ([`from_store`]). A control holds no
+/// content: the board holds it as it was put, once it is checked
+/// ([`Control::check`](symbios_canvas_protocol::Control::check)).
 pub fn keep(store: &Store, item: &Item) -> Result<HeldItem, Failure> {
     keep_reading(store, item, &mut ReadBack::default())
 }
@@ -106,6 +108,10 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
     item.check_labels()?;
     let content = match &item.content {
         Content::Stored { kind, hash, alt } => read.content(store, *kind, hash, alt.as_deref())?,
+        Content::Control(control) => {
+            control.check()?;
+            HeldContent::Control(control.clone())
+        }
         carried => keep_carried(store, carried)?,
     };
     Ok(HeldItem {
@@ -118,30 +124,35 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
 
 /// Checks a document, as `board_apply` carries it, as a board takes it, and keeps each item's content in the store
 /// as [`keep`] does: its items as the board will hold them, in its order; or every problem found, each with its
-/// place ([`Failure::document`]), as [`document_problems`] finds them, each item checked as [`keep`] checks it. A
-/// failure that is the canvas's rather than the document's, a store that is full or a disk that fails, ends the
-/// check: no item after it is kept, and the call fails with it.
+/// place ([`Failure::document`]), as [`document_problems`] finds them, each item checked as [`keep`] checks it, then
+/// as [`state_problems`] finds them in its state, and last as [`control_problems`] finds them in the values its
+/// controls show. A failure that is the canvas's rather than the document's, a
+/// store that is full or a disk that fails, ends the check: no item after it is kept, and the call fails with it.
 pub fn keep_document(
     store: &Store,
     title: Option<&str>,
     items: &[Item],
     layout: Option<&Node>,
+    state: &State,
 ) -> Result<Vec<HeldItem>, Failure> {
     let mut held = Vec::with_capacity(items.len().min(MAX_BOARD_ITEMS));
+    // Where each item kept is among the document's items, for the checks of its controls.
+    let mut held_at = Vec::with_capacity(held.capacity());
     let mut ended = None;
     let mut read = ReadBack::default();
-    let problems = document_problems(
+    let mut problems = document_problems(
         title,
         items,
         |item| Some(item.id.clone()),
         layout,
-        |_, item| {
+        |index, item| {
             if ended.is_some() {
                 return None;
             }
             match keep_reading(store, item, &mut read) {
                 Ok(kept) => {
                     held.push(kept);
+                    held_at.push(index);
                     None
                 }
                 Err(failure) if canvas_failed(&failure) => {
@@ -155,6 +166,13 @@ pub fn keep_document(
     if let Some(failure) = ended {
         return Err(failure);
     }
+    problems.extend(state_problems(
+        state.iter().map(|(name, start)| (name.as_str(), Ok(start))),
+    ));
+    problems.extend(control_problems(
+        held_at.into_iter().map(|index| (index, &items[index])),
+        |name| state.get(name).map(|start| Some(start.type_of())),
+    ));
     if problems.is_empty() {
         Ok(held)
     } else {
@@ -223,6 +241,17 @@ fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure
             columns: columns.clone(),
             rows: count(rows.len()),
         },
+        // None comes here: `keep` holds a control as it was put, and `stored` above refuses one.
+        Content::Control(control) => {
+            return Err(Failure::new(
+                Code::Internal,
+                format!(
+                    "a {} came to be kept as a content an item carries, and a control holds none",
+                    control.kind()
+                ),
+                "this is a bug in the canvas: report it with the command",
+            ));
+        }
         // None comes here: `keep` reads a content named by its hash from the store, and `stored` above refuses one.
         Content::Stored { hash, .. } => {
             return Err(Failure::new(
@@ -257,6 +286,17 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<HeldConte
     }
     let hash_text = hash.to_string();
     Ok(match kind {
+        // None comes here: a control has no `hash` to name a content by, as it holds none.
+        Kind::Button | Kind::Toggle | Kind::Choice | Kind::Slider | Kind::Number | Kind::Field => {
+            return Err(Failure::new(
+                Code::Internal,
+                format!(
+                    "a {} came to be read from the store, and a control holds no content",
+                    kind.name()
+                ),
+                "this is a bug in the canvas: report it with the command",
+            ));
+        }
         Kind::Text | Kind::Markdown => {
             if let Err(error) = std::str::from_utf8(&bytes) {
                 return Err(Failure::new(
@@ -444,7 +484,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::control::tests::TestDir;
     use image::{ImageEncoder, Rgba, RgbaImage};
-    use symbios_canvas_protocol::{Bytes, Cell, Id, MAX_STORE_BYTES};
+    use symbios_canvas_protocol::{
+        Bytes, Cell, Id, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, StateValue,
+    };
 
     /// A PNG file of `width` by `height` pixels.
     pub(crate) fn png(width: u32, height: u32) -> Vec<u8> {
@@ -871,6 +913,10 @@ pub(crate) mod tests {
             Some(&layout(
                 serde_json::json!({"row": [{"item": "a"}, {"item": "b"}]}),
             )),
+            &State::from([(
+                Id::new("bpm").unwrap(),
+                symbios_canvas_protocol::StateValue::Number(90.0),
+            )]),
         )
         .unwrap();
         let refused = keep_document(
@@ -891,6 +937,12 @@ pub(crate) mod tests {
             Some(&layout(serde_json::json!(
                 {"row": [{"item": "a"}, {"item": "ghost"}, {"column": [{"item": "spirit"}]}]}
             ))),
+            &State::from([(
+                Id::new("key").unwrap(),
+                symbios_canvas_protocol::StateValue::Text(
+                    "w".repeat(symbios_canvas_protocol::MAX_STATE_TEXT_BYTES + 1),
+                ),
+            )]),
         )
         .unwrap_err();
 
@@ -917,6 +969,7 @@ pub(crate) mod tests {
                 ("items[3]", Some("broken"), Code::BadContent),
                 ("layout", None, Code::BadLayout),
                 ("layout", None, Code::BadLayout),
+                ("state.key", None, Code::TooLarge),
             ]
         );
         assert!(
@@ -929,6 +982,89 @@ pub(crate) mod tests {
                 && refused.problems[5].message.contains("`spirit`"),
             "{:?}",
             refused.problems
+        );
+    }
+
+    #[test]
+    fn a_documents_controls_are_held_as_put_and_each_shows_a_value_its_state_declares_after_the_other_problems()
+     {
+        let dir = TestDir::new("items-document-controls");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let control = |id: &str, wire: &serde_json::Value| {
+            item(id, serde_json::from_value(wire.clone()).unwrap())
+        };
+        let name = |name: &str| Id::new(name).unwrap();
+        let tempo =
+            serde_json::json!({"kind": "slider", "value": "bpm", "min": 40, "max": 200, "step": 5});
+        let bpm = (name("bpm"), StateValue::Number(90.0));
+
+        let kept = keep_document(
+            &store,
+            None,
+            &[control("tempo", &tempo)],
+            None,
+            &State::from([bpm.clone()]),
+        )
+        .unwrap();
+        let refused = keep_document(
+            &store,
+            None,
+            &[
+                control(
+                    "go",
+                    &serde_json::json!({"kind": "button", "label": "Go", "value": "presses"}),
+                ),
+                control(
+                    "broken",
+                    &serde_json::json!({"kind": "slider", "value": "bpm", "min": 5, "max": 5}),
+                ),
+                control(
+                    "loop",
+                    &serde_json::json!({"kind": "toggle", "value": "key"}),
+                ),
+                control("tempo", &tempo),
+            ],
+            None,
+            &State::from([
+                bpm,
+                (
+                    name("key"),
+                    StateValue::Text("w".repeat(MAX_STATE_TEXT_BYTES + 1)),
+                ),
+            ]),
+        )
+        .unwrap_err();
+
+        assert_eq!(kept.len(), 1);
+        assert!(matches!(kept[0].content, HeldContent::Control(_)));
+        assert_eq!(
+            serde_json::to_value(&kept[0].content).unwrap(),
+            tempo,
+            "a control is held as it was put"
+        );
+        let found: Vec<(&str, Option<&str>, Code)> = refused
+            .problems
+            .iter()
+            .map(|problem| {
+                (
+                    problem.at.as_str(),
+                    problem.item.as_ref().map(Id::as_str),
+                    problem.code,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("items[1]", Some("broken"), Code::BadContent),
+                ("state.key", None, Code::TooLarge),
+                ("items[0].content.value", Some("go"), Code::NoSuchState),
+                ("items[2].content.value", Some("loop"), Code::BadDocument),
+            ]
+        );
+        assert_eq!(
+            refused.problems[3].message,
+            "the toggle control shows `key`, which is text, and a toggle control shows true or false"
         );
     }
 
@@ -947,8 +1083,8 @@ pub(crate) mod tests {
             })
             .collect();
 
-        let too_many = keep_document(&store, None, &many, None).unwrap_err();
-        let full = keep_document(&store, None, &many[..1], None).unwrap_err();
+        let too_many = keep_document(&store, None, &many, None, &State::new()).unwrap_err();
+        let full = keep_document(&store, None, &many[..1], None, &State::new()).unwrap_err();
 
         assert_eq!(too_many.code, Code::BadDocument);
         let problem = &too_many.problems[..];

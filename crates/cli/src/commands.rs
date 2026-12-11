@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
     Answer, Bytes, Call, Code, Content, ContentHash, ContentLacking, Failure, Id, Item,
-    PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken, check_label,
-    socket_path,
+    PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken, State, StateRead,
+    StateType, StateValue, check_label, socket_path,
 };
 
 use crate::Env;
@@ -90,9 +90,17 @@ enum Runs {
     Patch,
     Item(OnItem),
     Layout,
+    State(OnState),
     Content(OnContent),
     Snapshot,
     Kinds,
+}
+
+/// What a state command does with the state of one of the session's boards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnState {
+    Get,
+    Set,
 }
 
 /// What a content command does with the canvas's store.
@@ -136,7 +144,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 20] = [
+static COMMANDS: [Command; 22] = [
     Command {
         takes: Takes {
             name: "help",
@@ -221,26 +229,31 @@ static COMMANDS: [Command; 20] = [
     Command {
         takes: Takes {
             name: "board apply",
-            usage: "canvas board apply <board> (--file <path> | --stdin) [--show] [--snapshot <path>] \
+            usage: "canvas board apply <board> (--file <path> | --stdin) [--show] [--reset-state] [--snapshot <path>] \
                     [--session <session>]",
             arguments: &["<board>"],
             values: &["file", SNAPSHOT, SESSION],
-            flags: &["stdin", "show"],
+            flags: &["stdin", "show", "reset-state"],
         },
         does: "make one of the session's boards what a document says, in one call: the JSON {\"title\": ..., \
-               \"items\": [<item>, ...], \"layout\": <node>}, read from a file or stdin, each part optional. An item \
+               \"items\": [<item>, ...], \"layout\": <node>, \"state\": {\"<name>\": <value>, ...}}, read from a file \
+               or stdin, each part optional. An item \
                is as `item_put` carries it, such as {\"id\": \"intro\", \"caption\": \"...\", \"content\": \
                {\"kind\": \"markdown\", \"markdown\": \"...\"}}, and its content may name a file in place of its \
                own field, such as {\"kind\": \"image\", \"file\": \"figure.png\", \"alt\": \"...\"}, read as `item \
                put --file` reads it, a relative path from the directory the command runs in; `canvas kinds` lists \
                each kind's fields, and `layout set` a layout's. A board the session lacks is made, the items the \
-               document does not name are removed, and a board without a title takes its id. A file is sent only \
-               when the canvas's store lacks it, so the same document again sends no file and makes no revision. A \
-               document with problems changes nothing: the failure, `bad_document`, lists each with its place. With \
-               --show, the board's tab comes to the front inside the canvas in the same call, as `board show` brings \
-               it. With --snapshot <path>, the board is drawn once it is applied, as `canvas snapshot` draws it, and \
-               the answer adds `snapshot`: what `canvas snapshot` prints, which says why when there is no picture; \
-               the board stays applied either way",
+               document does not name are removed, and a board without a title takes its id. `state` declares the \
+               names of the board's state, each with its starting value, a number, true or false, or a string, whose \
+               type the name keeps: a name the board has a value of that type for keeps its value, a new one starts \
+               from its starting value, and a name not declared goes; with --reset-state every value starts again \
+               from its starting value. `state get` and `state set` read and set the values. A file is sent only \
+               when the canvas's store lacks it, so the same document again sends no file, makes no revision and \
+               leaves the values as they are. A document with problems changes nothing: the failure, \
+               `bad_document`, lists each with its place. With --show, the board's tab comes to the front inside \
+               the canvas in the same call, as `board show` brings it. With --snapshot <path>, the board is drawn \
+               once it is applied, as `canvas snapshot` draws it, and the answer adds `snapshot`: what `canvas \
+               snapshot` prints, which says why when there is no picture; the board stays applied either way",
         example: "canvas board apply review --file review.json --show --snapshot review.png",
         runs: Runs::Apply,
     },
@@ -259,8 +272,9 @@ static COMMANDS: [Command; 20] = [
                one, its content naming a file if it likes; {\"remove\": \"<item>\"} removes one; {\"set\": \
                {\"item\": \"<item>\", \"caption\": \"...\"}} gives an item on the board a new `title`, \
                `caption` or, for an image, `alt`, null taking one away; {\"layout\": <node>} sets the layout, \
-               null the default; {\"title\": \"...\"} sets the board's title. Each change meets the board as \
-               those before it left it. A file is sent only when the canvas's store lacks it. A patch that \
+               null the default; {\"title\": \"...\"} sets the board's title; {\"state\": {\"<name>\": <value>, \
+               ...}} declares names of the board's state with their starting values as `board apply` does, null \
+               declaring a name no more. Each change meets the board as those before it left it. A file is sent only when the canvas's store lacks it. A patch that \
                changes nothing makes no revision; one with problems changes nothing: the failure, \
                `bad_document`, lists each at its change. With --show, the board's tab comes to the front inside \
                the canvas in the same call, as `board show` brings it, and with --snapshot <path> the board is \
@@ -361,6 +375,45 @@ static COMMANDS: [Command; 20] = [
                does not name follow below it; `--default` goes back to one column",
         example: "canvas layout set plan --file layout.json",
         runs: Runs::Layout,
+    },
+    Command {
+        takes: Takes {
+            name: "state get",
+            usage: "canvas state get <board> [<name>...] [--session <session>]",
+            arguments: &["<board>", "[<name>...]"],
+            values: &[SESSION],
+            flags: &[],
+        },
+        does: "print the values of the state of one of the session's boards now, every one or those named, each a \
+               number, true or false, or text. A board declares the names of its state, each with its starting \
+               value, in its document's `state` (`board apply`) or in a patch's `state` change; a name it does not \
+               declare is refused, `no_such_state`, with every such name. Values are no revision: `board get` shows \
+               the starting values the document declares, and this the values now",
+        example: "canvas state get song bpm key",
+        runs: Runs::State(OnState::Get),
+    },
+    Command {
+        takes: Takes {
+            name: "state set",
+            usage: "canvas state set <board> (<name>=<value>... | --file <path> | --stdin) [--session <session>]",
+            arguments: &["<board>", "[<name>=<value>...]"],
+            values: &["file", SESSION],
+            flags: &["stdin"],
+        },
+        does: "set values of the state of one of the session's boards, together or not at all: as words, each \
+               NAME=VALUE, its value read as the type of its name, which the command line asks the canvas for \
+               first: a number such as 120 or 0.5, true or false, or text, everything after the first `=` as \
+               written; or as the JSON object {\"<name>\": <value>, ...}, read from a file or stdin and sent as \
+               typed. Each name must be one the board's document declares, and each value of the type of its \
+               starting value; values with a problem change nothing. As words, a name the board does not declare is \
+               refused, `no_such_state`, with every such name, by the `state_get` that asks for the types, and the \
+               first word that does not read as its name's type, `bad_arguments`, before the values are sent; from \
+               a file or stdin the canvas's failure, `bad_document`, lists every problem at its value, such as \
+               `values.bpm`. A text holds at most 65,536 bytes, and the \
+               board's values at most 1,048,576 bytes of text together. Values are no revision: the board's \
+               revision stays, its tab is not marked, and `changed` says whether a value changed",
+        example: "canvas state set song bpm=120 key=\"A minor\"",
+        runs: Runs::State(OnState::Set),
     },
     Command {
         takes: Takes {
@@ -484,6 +537,7 @@ pub fn run(args: &[String], env: &Env) -> Output {
         Runs::Patch => looked(patch(&command.takes, &words, env)),
         Runs::Item(on) => item(on, &command.takes, &words, env).into(),
         Runs::Layout => layout(&command.takes, &words, env).into(),
+        Runs::State(on) => state(on, &command.takes, &words, env).into(),
         Runs::Content(on) => in_store(on, &command.takes, &words, env).into(),
         Runs::Snapshot => snapshot(&command.takes, &words, env).into(),
         Runs::Kinds => {
@@ -625,8 +679,20 @@ fn apply(takes: &Takes, words: &Words, env: &Env) -> Result<(Reply, Option<Look>
     let socket = socket_path(|name| env.var(name))?;
     let look = Look::asked(words, &socket, &session, &board)?;
     let document = document::read(path, env)?;
-    let reply = apply_read(&socket, session, board, document, words.flag("show"), env)?;
+    let asks = Asks {
+        show: words.flag("show"),
+        reset_state: words.flag("reset-state"),
+    };
+    let reply = apply_read(&socket, session, board, document, asks, env)?;
     Ok((reply, look))
+}
+
+/// What a `board_apply` asks of the canvas beside its document: the board's tab brought to the front, and every value
+/// of the board's state started again.
+#[derive(Debug, Clone, Copy, Default)]
+struct Asks {
+    show: bool,
+    reset_state: bool,
 }
 
 /// The picture `--snapshot` asks for, of the board a command changed, once it is changed: drawn by the canvas on
@@ -717,7 +783,11 @@ fn from_kit(kit: Kit, words: &Words, env: &Env) -> Result<Value, Refusal> {
         adds,
     } = kit.write(words)?;
     let document = document::read_text(&document.to_string(), env)?;
-    let mut result = apply_read(&socket, session, board, document, show, env)?.into_result()?;
+    let asks = Asks {
+        show,
+        ..Asks::default()
+    };
+    let mut result = apply_read(&socket, session, board, document, asks, env)?.into_result()?;
     if let Value::Object(fields) = &mut result {
         fields.extend(adds);
         if let Some(look) = look {
@@ -735,7 +805,9 @@ fn apply_session(board: &Id, words: &Words, env: &Env) -> Result<Id, Failure> {
         title: None,
         items: Vec::new(),
         layout: None,
+        state: State::new(),
         show: false,
+        reset_state: false,
     };
     Call::new(session(words, env)?, request)
         .require_session()
@@ -743,15 +815,15 @@ fn apply_session(board: &Id, words: &Words, env: &Env) -> Result<Id, Failure> {
 }
 
 /// `board` made what `document` says, for `session`, as `board apply` makes it: the contents the canvas's store lacks
-/// put there, each once, and no other, and the board applied in one call, its tab brought to the front when `show`
-/// says so, with the canvas's answer as it came. A refusal on the way, such as a store that is full, is the answer,
-/// and the board is left as it was.
+/// put there, each once, and no other, and the board applied in one call, with what `asks` says, with the canvas's
+/// answer as it came. A refusal on the way, such as a store that is full, is the answer, and the board is left as it
+/// was.
 fn apply_read(
     socket: &Path,
     session: Id,
     board: Id,
     document: Document,
-    show: bool,
+    asks: Asks,
     env: &Env,
 ) -> Result<Reply, Failure> {
     if let Some(refusal) = put_lacking(socket, &document.files, env, Failure::document)? {
@@ -762,7 +834,9 @@ fn apply_read(
         title: document.title,
         items: document.items,
         layout: document.layout,
-        show,
+        state: document.state,
+        show: asks.show,
+        reset_state: asks.reset_state,
     };
     ask(socket, &Call::new(Some(session), request))
 }
@@ -1139,6 +1213,153 @@ fn layout(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
     )
 }
 
+/// A state command, for the session that `--session` or `CANVAS_SESSION` names, with the canvas's answer as it came:
+/// `state get` asks for the values of a board's state, every one or those named; `state set` sets values, given as
+/// NAME=VALUE words, each read as the type of its name, which the canvas is asked for first ([`typed`]), or as a JSON
+/// object read from a file or stdin and sent as typed ([`document::read_values`]). A command line the request cannot
+/// be made from is refused before any call, and so is a value that does not read as its name's type.
+fn state(on: OnState, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
+    let board = id("board", words.argument(0))?;
+    let given = words.arguments_from(1);
+    let session = session(words, env)?;
+    let request = match on {
+        OnState::Get => Request::StateGet {
+            board,
+            names: given
+                .iter()
+                .map(|word| id("name", word))
+                .collect::<Result<_, _>>()?,
+        },
+        OnState::Set => {
+            let from = match (given.is_empty(), words.value("file"), words.flag("stdin")) {
+                (false, None, false) => None,
+                (true, Some(path), false) => Some(Some(path)),
+                (true, None, true) => Some(None),
+                (true, None, false) => {
+                    return Err(refused(
+                        takes,
+                        "`state set` needs the values: NAME=VALUE words, --file <path>, or --stdin"
+                            .to_owned(),
+                    ));
+                }
+                _ => {
+                    return Err(refused(
+                        takes,
+                        "`state set` takes one of NAME=VALUE words, --file and --stdin".to_owned(),
+                    ));
+                }
+            };
+            let named = match from {
+                None => named_values(takes, given)?,
+                Some(_) => Vec::new(),
+            };
+            // Nothing is read or asked without a session, which the canvas would refuse the values for.
+            let set = Request::StateSet {
+                board: board.clone(),
+                values: State::new(),
+            };
+            Call::new(session.clone(), set).require_session()?;
+            let socket = socket_path(|name| env.var(name))?;
+            let values = match from {
+                Some(path) => document::read_values(path, env)?,
+                None => {
+                    let types = Request::StateGet {
+                        board: board.clone(),
+                        names: named.iter().map(|(name, _)| name.clone()).collect(),
+                    };
+                    let reply = ask(&socket, &Call::new(session.clone(), types))?;
+                    let Answer::Done(result) = &reply.answer else {
+                        return Ok(reply);
+                    };
+                    let read: StateRead =
+                        serde_json::from_value(result.clone()).map_err(|error| {
+                            Failure::new(
+                                Code::Internal,
+                                format!("the canvas's answer to `state_get` does not read: {error}"),
+                                "this is a bug in the canvas or in this command line: report it with the command",
+                            )
+                        })?;
+                    typed(named, &read.state)?
+                }
+            };
+            return ask(
+                &socket,
+                &Call::new(session, Request::StateSet { board, values }),
+            );
+        }
+    };
+    let socket = socket_path(|name| env.var(name))?;
+    ask(&socket, &Call::new(session, request))
+}
+
+/// The NAME=VALUE words of a `state set`, each name an id given once, with its value's word as written: everything
+/// after the first `=`.
+fn named_values(takes: &Takes, words: &[String]) -> Result<Vec<(Id, String)>, Failure> {
+    let mut named: Vec<(Id, String)> = Vec::with_capacity(words.len());
+    for word in words {
+        let Some((name, value)) = word.split_once('=') else {
+            return Err(refused(
+                takes,
+                format!("`{word}` gives no value: write each as NAME=VALUE, such as bpm=120"),
+            ));
+        };
+        let name = id("name", name)?;
+        if named.iter().any(|(given, _)| *given == name) {
+            return Err(refused(takes, format!("`{name}` is given twice")));
+        }
+        named.push((name, value.to_owned()));
+    }
+    Ok(named)
+}
+
+/// Each NAME=VALUE word's value read as the type of its name, as `declared`, the board's values now, have it: a
+/// number as a finite number, true or false as `true` or `false`, and text as written. A value that does not read as
+/// its type, or past its caps, is refused before it is sent, with its name and its type.
+fn typed(named: Vec<(Id, String)>, declared: &State) -> Result<State, Failure> {
+    let mut values = State::new();
+    for (name, word) in named {
+        let Some(now) = declared.get(&name) else {
+            return Err(Failure::new(
+                Code::Internal,
+                format!(
+                    "the canvas's answer to `state_get` lacks `{name}`, which it was asked for"
+                ),
+                "this is a bug in the canvas or in this command line: report it with the command",
+            ));
+        };
+        let not_of_type = |wanted: &str| {
+            Failure::new(
+                Code::BadArguments,
+                format!(
+                    "`{name}` is {}, and `{word}` is not",
+                    now.type_of().a_value()
+                ),
+                format!(
+                    "write {wanted}: a name keeps the type of the starting value its document declares, and `canvas \
+                     state get` prints the values with their types"
+                ),
+            )
+        };
+        let value = match now.type_of() {
+            StateType::Number => word
+                .parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite())
+                .map(StateValue::Number)
+                .ok_or_else(|| not_of_type("a number such as 120 or 0.5"))?,
+            StateType::Bool => match word.as_str() {
+                "true" => StateValue::Bool(true),
+                "false" => StateValue::Bool(false),
+                _ => return Err(not_of_type("true or false")),
+            },
+            StateType::Text => StateValue::Text(word.clone()),
+        };
+        value.check(name.as_str())?;
+        values.insert(name, value);
+    }
+    Ok(values)
+}
+
 /// The agent session a board command acts for: `--session`, or else a `CANVAS_SESSION` that is set, or none,
 /// which the canvas refuses for a request that needs one.
 fn session(words: &Words, env: &Env) -> Result<Option<Id>, Failure> {
@@ -1239,6 +1460,8 @@ mod tests {
                     "item put",
                     "item remove",
                     "layout set",
+                    "state get",
+                    "state set",
                     "content put",
                     "content has",
                     "snapshot",
@@ -1690,6 +1913,13 @@ mod tests {
         assert_eq!(names(&["help", "board", "list"]), ["board list"]);
         assert_eq!(names(&["help", "board"]).len(), 7);
         assert_eq!(names(&["help", "--help"]).len(), COMMANDS.len());
+        // Input in the person's place is for tests, which send it with this crate's client: no command sends it.
+        let help = run(&args(&["help"]), &Env::default());
+        let help = help.line().unwrap();
+        assert!(
+            !help.contains("stand_in") && !help.contains("stand-in"),
+            "{help}"
+        );
 
         let output = run(&args(&["help", "draw"]), &Env::default());
         let failure = failure(&output);
@@ -2036,6 +2266,9 @@ mod tests {
         assert_eq!(result["protocol"], PROTOCOL_VERSION);
         assert_eq!(result["requests"], json!(describe::answered()));
         assert_eq!(result["layout"], json!(describe::layout_fields()));
+        assert_eq!(result["apply"], json!(describe::apply_fields()));
+        assert_eq!(result["changes"], json!(describe::change_fields()));
+        assert_eq!(result["values"], json!(describe::value_types()));
         assert_eq!(result["limits"], json!(describe::limits()));
         let item: Vec<&str> = result["item"]
             .as_array()
@@ -2055,13 +2288,18 @@ mod tests {
             assert_eq!(kind["since"], info.since.as_str());
             assert_eq!(kind["fields"], json!(info.fields));
             assert_eq!(kind["limits"], json!(info.limits));
-            assert!(
-                kind["from"]
-                    .as_str()
-                    .is_some_and(|from| from.contains("--hash")),
-                "{kind}"
-            );
-            assert_eq!(kind["options"][0], "--title");
+            let from = kind["from"].as_str().unwrap_or_default();
+            if symbios_canvas_protocol::Control::KINDS.contains(&info.kind.as_str()) {
+                // Only a document or a patch puts a control: no file holds one, and `canvas item put` puts none.
+                assert!(
+                    from.contains("canvas board apply") && !from.contains("--hash"),
+                    "{kind}"
+                );
+                assert_eq!(kind.get("options"), None, "{kind}");
+            } else {
+                assert!(from.contains("--hash"), "{kind}");
+                assert_eq!(kind["options"][0], "--title");
+            }
         }
         assert_eq!(
             kinds[2]["options"],
@@ -2098,7 +2336,9 @@ mod tests {
             .iter()
             .map(|kind| kind["kind"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["text", "markdown", "image"]);
+        let mut lesser_kinds = vec!["text", "markdown", "image"];
+        lesser_kinds.extend(symbios_canvas_protocol::Control::KINDS);
+        assert_eq!(names, lesser_kinds);
         // The command line's own reading of a kind is joined to the canvas's description of it.
         assert_eq!(
             result["kinds"][2]["options"],
@@ -3218,5 +3458,328 @@ mod tests {
             );
         }
         assert!(!dir.join("plan.png").exists());
+    }
+
+    /// The variables of a command line that talks to the canvas on `socket` for the session `s1`.
+    fn session_env(socket: &std::path::Path) -> Env {
+        Env::new(
+            [
+                ("CANVAS_SOCKET", socket.as_os_str().to_owned()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        )
+    }
+
+    #[test]
+    fn state_get_sends_the_names_asked_for_or_none_and_prints_the_answer_as_it_came() {
+        let dir = TestDir::new("state-get");
+        let socket = dir.join("c.sock");
+        let line =
+            r#"{"ok": true, "result": {"board": "song", "state": {"bpm": 90, "key": "Am"}}}"#;
+        let canvas = canvas_by_command(&socket, 2, move |_| line.to_owned());
+
+        let named = run(
+            &args(&["state", "get", "song", "bpm", "key"]),
+            &session_env(&socket),
+        );
+        let all = run(&args(&["state", "get", "song"]), &session_env(&socket));
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(
+            calls[0],
+            json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": {
+                "command": "state_get", "board": "song", "names": ["bpm", "key"]
+            }})
+        );
+        assert_eq!(
+            calls[1]["request"],
+            json!({"command": "state_get", "board": "song"})
+        );
+        assert_eq!(named.line().unwrap(), line);
+        assert!(all.is_ok());
+    }
+
+    #[test]
+    fn state_set_reads_each_word_as_the_type_of_its_name_which_it_asks_the_canvas_for_first() {
+        let dir = TestDir::new("state-set-words");
+        let socket = dir.join("c.sock");
+        let canvas = canvas_by_command(&socket, 2, |call| {
+            let result = match call["request"]["command"].as_str().unwrap() {
+                "state_get" => {
+                    json!({"board": "song", "state": {"bpm": 90, "key": "Am", "playing": false, "swing": 0.5}})
+                }
+                "state_set" => json!({"board": "song", "changed": true}),
+                other => panic!("the command line sent `{other}`"),
+            };
+            json!({"ok": true, "result": result}).to_string()
+        });
+
+        let output = run(
+            &args(&[
+                "state",
+                "set",
+                "song",
+                "bpm=120",
+                "key=A=minor, slowly",
+                "playing=true",
+                "swing=0.25",
+            ]),
+            &session_env(&socket),
+        );
+
+        let calls = canvas.join().unwrap();
+        assert!(output.is_ok(), "{:?}", output.answer());
+        assert_eq!(
+            calls[0]["request"],
+            json!({"command": "state_get", "board": "song", "names": ["bpm", "key", "playing", "swing"]})
+        );
+        assert_eq!(
+            calls[1],
+            json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": {
+                "command": "state_set",
+                "board": "song",
+                "values": {"bpm": 120, "key": "A=minor, slowly", "playing": true, "swing": 0.25}
+            }})
+        );
+    }
+
+    #[test]
+    fn a_word_that_does_not_read_as_its_names_type_is_refused_before_the_values_are_sent() {
+        let dir = TestDir::new("state-set-typed");
+        let socket = dir.join("c.sock");
+        let lines = [
+            &["bpm=fast"][..],
+            &["bpm=inf"],
+            &["bpm=1e400"],
+            &["bpm= 90"],
+            &["playing=yes"],
+            &["playing=True"],
+        ];
+        // Each line asks for the types, and sends nothing after.
+        let canvas = canvas_by_command(&socket, lines.len(), |call| {
+            assert_eq!(call["request"]["command"], "state_get");
+            json!({"ok": true, "result": {"board": "song", "state": {"bpm": 90, "playing": false}}})
+                .to_string()
+        });
+
+        let refused: Vec<Failure> = lines
+            .iter()
+            .map(|words| {
+                let mut line = vec!["state", "set", "song"];
+                line.extend_from_slice(words);
+                failure(&run(&args(&line), &session_env(&socket))).clone()
+            })
+            .collect();
+
+        canvas.join().unwrap();
+        for (failure, words) in refused.iter().zip(lines) {
+            assert_eq!(failure.code, Code::BadArguments, "{words:?}");
+        }
+        assert_eq!(refused[0].message, "`bpm` is a number, and `fast` is not");
+        assert!(
+            refused[0].hint.contains("a number such as 120"),
+            "{}",
+            refused[0].hint
+        );
+        assert_eq!(
+            refused[4].message,
+            "`playing` is true or false, and `yes` is not"
+        );
+        assert!(
+            refused[4].hint.starts_with("write true or false"),
+            "{}",
+            refused[4].hint
+        );
+    }
+
+    #[test]
+    fn state_set_from_a_file_or_stdin_sends_its_values_as_typed_in_one_call() {
+        let dir = TestDir::new("state-set-file");
+        let socket = dir.join("c.sock");
+        let values = dir.join("values.json");
+        std::fs::write(&values, r#"{"key": "C", "bpm": 120, "playing": true}"#).unwrap();
+        let canvas = canvas_by_command(&socket, 2, |call| {
+            assert_eq!(call["request"]["command"], "state_set");
+            json!({"ok": true, "result": {"board": "song", "changed": true}}).to_string()
+        });
+
+        let from_file = run(
+            &args(&["state", "set", "song", "--file", values.to_str().unwrap()]),
+            &session_env(&socket),
+        );
+        let from_stdin = run(
+            &args(&["state", "set", "song", "--stdin"]),
+            &session_env(&socket).with_input(&b"{\"swing\": 0.5}"[..]),
+        );
+
+        let calls = canvas.join().unwrap();
+        assert!(from_file.is_ok() && from_stdin.is_ok());
+        assert_eq!(
+            calls[0]["request"],
+            json!({"command": "state_set", "board": "song", "values": {"bpm": 120, "key": "C", "playing": true}})
+        );
+        assert_eq!(calls[1]["request"]["values"], json!({"swing": 0.5}));
+    }
+
+    #[test]
+    fn a_state_command_line_that_makes_no_request_is_refused_before_any_call() {
+        // No canvas: a call would fail with `not_running`.
+        let dir = TestDir::new("state-refused");
+        let env = session_env(&dir.join("c.sock"));
+        let unread = dir.join("unread.json");
+        std::fs::write(
+            &unread,
+            r#"{"bpm": null, "a b": 1, "key": "C", "key": "D"}"#,
+        )
+        .unwrap();
+        let unread = unread.to_str().unwrap();
+        for (line, code, says) in [
+            (
+                &["state", "set", "song"][..],
+                Code::BadArguments,
+                "needs the values",
+            ),
+            (
+                &["state", "set", "song", "bpm=1", "--stdin"][..],
+                Code::BadArguments,
+                "takes one of",
+            ),
+            (
+                &["state", "set", "song", "--file", "x", "--stdin"][..],
+                Code::BadArguments,
+                "takes one of",
+            ),
+            (
+                &["state", "set", "song", "bpm"][..],
+                Code::BadArguments,
+                "`bpm` gives no value",
+            ),
+            (
+                &["state", "set", "song", "a b=1"][..],
+                Code::BadId,
+                "the name `a b`",
+            ),
+            (
+                &["state", "set", "song", "bpm=1", "bpm=2"][..],
+                Code::BadArguments,
+                "`bpm` is given twice",
+            ),
+            (
+                &["state", "get", "song", "a.b"][..],
+                Code::BadId,
+                "the name `a.b`",
+            ),
+            (&["state", "get"][..], Code::BadArguments, "needs <board>"),
+            (
+                &["state", "set", "song", "--file", unread][..],
+                Code::BadDocument,
+                "the call has 3 problems",
+            ),
+        ] {
+            let output = run(&args(line), &env);
+            let failure = failure(&output);
+            assert_eq!(failure.code, code, "{line:?}: {failure:?}");
+            assert!(
+                failure.message.contains(says),
+                "{line:?}: {}",
+                failure.message
+            );
+        }
+        let output = run(&args(&["state", "set", "song", "--file", unread]), &env);
+        let found: Vec<(&str, Code)> = failure(&output)
+            .problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("values.bpm", Code::BadDocument),
+                ("values", Code::BadId),
+                ("values.key", Code::BadDocument)
+            ]
+        );
+        // Without a session, nothing is read or asked.
+        let sessionless = Env::new([("CANVAS_SOCKET", dir.join("c.sock"))], None);
+        let output = run(&args(&["state", "set", "song", "bpm=1"]), &sessionless);
+        assert_eq!(
+            (failure(&output).code, failure(&output).message.as_str()),
+            (
+                Code::SessionRequired,
+                "`state_set` needs a session, and the request names none"
+            )
+        );
+    }
+
+    #[test]
+    fn a_canvas_from_before_board_state_is_said_to_lack_its_requests() {
+        let dir = TestDir::new("state-older");
+        let socket = dir.join("c.sock");
+        let mut older = describe::description();
+        older.build = "0.0.9".into();
+        older
+            .requests
+            .retain(|command| !command.starts_with("state_"));
+        let older = described(&older);
+        let canvas = canvas_by_command(&socket, 2, move |call| {
+            match call["request"]["command"].as_str().unwrap() {
+                "describe" => older.clone(),
+                _ => r#"{"ok": false, "error": {"code": "bad_request", "message": "the canvas could not read the request: unknown variant `state_get`", "hint": "h"}}"#.to_owned(),
+            }
+        });
+
+        let output = run(
+            &args(&["state", "set", "song", "bpm=120"]),
+            &session_env(&socket),
+        );
+
+        canvas.join().unwrap();
+        let older = failure(&output);
+        assert_eq!(older.code, Code::OlderCanvas);
+        assert!(
+            older.message.contains("the request `state_get`"),
+            "{}",
+            older.message
+        );
+    }
+
+    #[test]
+    fn board_apply_sends_the_documents_state_and_asks_for_it_to_start_again_with_reset_state() {
+        let dir = TestDir::new("board-apply-state");
+        let socket = dir.join("c.sock");
+        let document = dir.join("song.json");
+        std::fs::write(
+            &document,
+            r#"{"title": "Song", "state": {"bpm": 90, "key": "Am"}}"#,
+        )
+        .unwrap();
+        let canvas = canvas_by_command(&socket, 2, |_| {
+            json!({"ok": true, "result": {"board": "song", "revision": 1, "created": false, "changed": false}})
+                .to_string()
+        });
+        let apply = |more: &[&str]| {
+            let mut line = vec![
+                "board",
+                "apply",
+                "song",
+                "--file",
+                document.to_str().unwrap(),
+            ];
+            line.extend_from_slice(more);
+            run(&args(&line), &session_env(&socket))
+        };
+
+        let kept = apply(&[]);
+        let reset = apply(&["--reset-state"]);
+
+        let calls = canvas.join().unwrap();
+        assert!(kept.is_ok() && reset.is_ok());
+        assert_eq!(
+            calls[0]["request"],
+            json!({"command": "board_apply", "board": "song", "title": "Song", "state": {"bpm": 90, "key": "Am"}})
+        );
+        assert_eq!(calls[1]["request"]["reset_state"], true);
+        assert_eq!(calls[1]["request"]["state"], calls[0]["request"]["state"]);
     }
 }

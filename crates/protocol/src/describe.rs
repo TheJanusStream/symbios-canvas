@@ -1,9 +1,11 @@
 //! What a canvas knows, for a client to learn it from rather than from a page: each kind of item with what it shows,
-//! its fields and their types, and its limits; the fields of an item and of a layout's node; the requests it answers
-//! and its limits by name ([`Description`]). A canvas answers `describe` with it, and `canvas kinds` prints the
-//! running canvas's, or the command line's own when none answers. Its tests read and write every field it names
-//! through the types it describes, and compare it with the lists of fields and kinds that serde derives from those
-//! types, so it cannot fall behind them.
+//! its fields and their types, and its limits; the fields of an item and of a layout's node; the fields of a
+//! `board_apply`, the changes of a `board_patch`, and the types of a board's state; the requests it answers and its
+//! limits by name ([`Description`]). A canvas started for tests lists the requests for tests ([`FOR_TESTS`]) among
+//! those it answers; a canvas with a window does not answer them. A canvas answers `describe` with it, and
+//! `canvas kinds` prints the running canvas's, or the command line's own when none answers. Its tests read and
+//! write every field it names through the types it describes, and compare it with the lists of fields and kinds that
+//! serde derives from those types, so it cannot fall behind them.
 //!
 //! A new kind, field or request never raises [`PROTOCOL_VERSION`]. Each kind and field says instead the first build
 //! of the canvas that has it, its `since`, to compare with the `app` version that a running canvas's `status`
@@ -17,8 +19,8 @@ use serde_json::Value;
 use crate::{
     Id, MAX_ANSWER_SECS, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
     MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES,
-    MAX_SMALL_LINE_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_WAIT_SECS,
-    PROTOCOL_VERSION, Request,
+    MAX_SMALL_LINE_BYTES, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
+    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_WAIT_SECS, PROTOCOL_VERSION, Request,
 };
 
 /// The build of the canvas this crate belongs to, as `status` reports a running canvas's in `app`.
@@ -29,7 +31,12 @@ pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 /// and its description leaves them out of the requests it lists.
 pub const NOT_YET: &[(&str, &str)] = &[("events", "events arrive with milestone M2")];
 
-/// The first build of the canvas: the four kinds of milestone M1 and their fields.
+/// The requests that only a canvas started for tests answers: `stand_in`, input in the person's place. A canvas
+/// started for tests lists them among the requests it answers; a canvas with a window refuses them, as the person's
+/// input is the person's, and leaves them out.
+pub const FOR_TESTS: &[&str] = &["stand_in"];
+
+/// The first build of the canvas: the kinds of milestone M1 and their fields.
 ///
 /// A kind or a field added later names as its `since` the first build that has it. The workspace's version is
 /// raised to that build, or to a pre-release of it, before the first addition of a cycle lands: then a canvas built
@@ -58,15 +65,18 @@ pub struct KindInfo {
     pub limits: Vec<String>,
 }
 
-/// One field of an item, or of an item's content. As with [`KindInfo`], every field but `name` reads as empty, or
-/// as not required, when it is missing.
+/// One field of an item, of an item's content, of a layout's node or of a `board_apply`; one change of a
+/// `board_patch`, named by its key; or one type of a board's state value. As with [`KindInfo`], every field but `name`
+/// reads as empty, or as not required, when it is missing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldInfo {
     /// Its name.
     pub name: String,
     /// Its JSON type: `string`; `id`, a string that keeps the rules for ids; `hash`, a content's hash, 32 lowercase
-    /// hexadecimal digits; `base64`, a string of a file's bytes; `number`; `string[]`, an array of strings;
-    /// `cell[][]`, an array of rows, each an array of cells; `node[]`, an array of a layout's nodes; or `object`.
+    /// hexadecimal digits; `base64`, a string of a file's bytes; `number`; `boolean`, `true` or `false`;
+    /// `string[]`, an array of strings; `cell[][]`, an array of rows, each an array of cells; `node[]`, an array of a
+    /// layout's nodes; `item[]`, an array of items; `option[]`, an array of a choice's options, each a number, a
+    /// string or an object; or `object`.
     #[serde(default)]
     pub r#type: String,
     /// Whether a put must give it. A kind's content is required, though `hash` may stand in its place, as the
@@ -102,6 +112,15 @@ pub struct Description {
     /// The fields a node of a layout may have.
     #[serde(default)]
     pub layout: Vec<FieldInfo>,
+    /// The fields a `board_apply` carries beside `command` and `board`: the document's, and what to do with it.
+    #[serde(default)]
+    pub apply: Vec<FieldInfo>,
+    /// The changes a `board_patch` carries, each named by its key.
+    #[serde(default)]
+    pub changes: Vec<FieldInfo>,
+    /// The types a value of a board's state may have, each named as a message names it.
+    #[serde(default)]
+    pub values: Vec<FieldInfo>,
     /// Its limits by name, as [`limits`] writes them: each a whole number of bytes, pixels, items or seconds. A limit
     /// that is not one, as a later build might give, is passed over when a description is read.
     #[serde(default, deserialize_with = "whole_limits")]
@@ -215,6 +234,136 @@ pub fn layout_fields() -> Vec<FieldInfo> {
     ]
 }
 
+/// The fields a `board_apply` carries beside `command` and `board`: the document's `title`, `items`, `layout` and
+/// `state`, and `show` and `reset_state`, which say what to do with it.
+pub fn apply_fields() -> Vec<FieldInfo> {
+    vec![
+        field(
+            "title",
+            "string",
+            false,
+            format!(
+                "the title on the board's tab, at most {} bytes; the board's id when not given",
+                thousands(MAX_LABEL_BYTES)
+            ),
+        ),
+        field(
+            "items",
+            "item[]",
+            false,
+            format!(
+                "the board's items, in their order, each with its content or its content's hash, at most {}; an item \
+                 the document does not name is removed",
+                thousands(MAX_BOARD_ITEMS)
+            ),
+        ),
+        field(
+            "layout",
+            "object",
+            false,
+            "the board's layout, a node whose fields `layout` describes; the default, one column, when not given",
+        ),
+        field(
+            "state",
+            "object",
+            false,
+            format!(
+                "the names of the board's state, at most {}, each an id with its starting value, a number, true or \
+                 false, or a string, whose type the name keeps, the strings together at most {} bytes; a name the \
+                 board holds a value of that type for keeps it, any other starts from its starting value, and a name \
+                 not declared is taken away",
+                thousands(MAX_STATE_NAMES),
+                thousands(MAX_STATE_BYTES)
+            ),
+        ),
+        field(
+            "show",
+            "boolean",
+            false,
+            "whether the board's tab comes to the front inside the canvas once the call is done",
+        ),
+        field(
+            "reset_state",
+            "boolean",
+            false,
+            "whether every value of the board's state starts again from its starting value, rather than keep the \
+             value it has",
+        ),
+    ]
+}
+
+/// The changes a `board_patch` carries, each an object of one key that names it: `put`, `remove`, `set`, `layout`,
+/// `title` and `state`, in the order of [`Change::NAMES`](crate::Change::NAMES).
+pub fn change_fields() -> Vec<FieldInfo> {
+    vec![
+        field(
+            "put",
+            "object",
+            false,
+            "an item, with its content or its content's hash: one of an id the board has replaces that item in its \
+             place, and a new one goes at the end",
+        ),
+        field(
+            "remove",
+            "id",
+            false,
+            "the item of this id goes, and the layout loses it; one the board does not have is no failure",
+        ),
+        field(
+            "set",
+            "object",
+            false,
+            "`item`, an item on the board, with new words in `title`, `caption` or `alt`, each a string, or null to \
+             take it away; the item keeps its content and its place",
+        ),
+        field(
+            "layout",
+            "object",
+            false,
+            "the board's layout, every item of which must be on the board; null goes back to the default, one column",
+        ),
+        field("title", "string", false, "the title on the board's tab"),
+        field(
+            "state",
+            "object",
+            false,
+            format!(
+                "names of the board's state, each with its starting value, or with null to declare the name no more \
+                 and take its value away; a name the board declares keeps its value when the starting value is of its \
+                 type; after it the board declares at most {} names, their strings at most {} bytes together",
+                thousands(MAX_STATE_NAMES),
+                thousands(MAX_STATE_BYTES)
+            ),
+        ),
+    ]
+}
+
+/// The types a value of a board's state may have: `number`, `bool` and `text`, in the order of
+/// [`StateType::ALL`](crate::StateType::ALL). A name keeps the type of the starting value its document declares.
+pub fn value_types() -> Vec<FieldInfo> {
+    vec![
+        field(
+            "number",
+            "number",
+            false,
+            "a number, never NaN nor infinite; a whole number within 2^53 reads back as it was written, any other \
+             as the nearest 64-bit float",
+        ),
+        field("bool", "boolean", false, "true or false"),
+        field(
+            "text",
+            "string",
+            false,
+            format!(
+                "a string of at most {} bytes of UTF-8; the strings of a board's values, and those of its starting \
+                 values, at most {} bytes together",
+                thousands(MAX_STATE_TEXT_BYTES),
+                thousands(MAX_STATE_BYTES)
+            ),
+        ),
+    ]
+}
+
 /// The field every kind has besides its own: `hash`, which names a content the store holds in place of `what`, the
 /// field or fields that carry the kind's content.
 fn hash_field(what: &str, holds: &str) -> FieldInfo {
@@ -229,7 +378,191 @@ fn hash_field(what: &str, holds: &str) -> FieldInfo {
     )
 }
 
-/// Every kind an item can be, in the order of [`Content::KINDS`](crate::Content::KINDS).
+/// A control's `label`: words it shows, which `where` says.
+fn label_field(required: bool, r#where: &str) -> FieldInfo {
+    field(
+        "label",
+        "string",
+        required,
+        format!("{where}, at most {} bytes", thousands(MAX_LABEL_BYTES)),
+    )
+}
+
+/// A control's `value`: the name of the value of the board's state that it shows and changes, of the type `of`.
+fn value_field(of: &str, does: &str) -> FieldInfo {
+    field(
+        "value",
+        "id",
+        true,
+        format!("the name of the value it {does}, which the board's `state` declares, {of}"),
+    )
+}
+
+/// The limits every control keeps: its `value`, of the type `of`, and its words, `words`.
+fn control_limits(of: &str, words: &str, more: Vec<String>) -> Vec<String> {
+    more.into_iter()
+        .chain([
+            format!("`value` a name the board's `state` declares, of {of}"),
+            format!("{words} at most {} bytes", thousands(MAX_LABEL_BYTES)),
+        ])
+        .collect()
+}
+
+/// The kinds the person operates, controls, in the order of [`Control::KINDS`](crate::Control::KINDS). Each shows a
+/// value of its board's state and changes it in the frame the person touches it, without the agent.
+fn control_kinds() -> Vec<KindInfo> {
+    vec![
+        kind(
+            "button",
+            "a button with its label; each press adds 1 to its value, so that the agent sees a press as the count \
+             going up",
+            vec![
+                label_field(true, "the words on the button"),
+                value_field("a number", "counts the presses in"),
+            ],
+            control_limits("a number", "`label`", vec![]),
+        ),
+        kind(
+            "toggle",
+            "a checkbox with its label, ticked while its value is true; a click flips the value",
+            vec![
+                label_field(false, "words beside the checkbox"),
+                value_field("true or false", "shows and flips"),
+            ],
+            control_limits("true or false", "`label`", vec![]),
+        ),
+        kind(
+            "choice",
+            "its options, side by side as buttons or one per line as radio buttons, with the one equal to its value \
+             selected, and none when no option is; a click on an option sets the value to the option's",
+            vec![
+                label_field(false, "words above the options"),
+                value_field(
+                    "of the type of the options",
+                    "shows and sets, a number or a string",
+                ),
+                field(
+                    "options",
+                    "option[]",
+                    true,
+                    "the options, in order: each the number or the string it sets, or an object of that `value` and \
+                     a `label`, the words shown in its place; all numbers or all strings, no two the same",
+                ),
+                field(
+                    "style",
+                    "string",
+                    false,
+                    "`buttons`, the options side by side, the default; or `list`, one per line as radio buttons",
+                ),
+            ],
+            control_limits(
+                "the type of the options",
+                "`label` and each option's `label`",
+                vec![format!(
+                    "1 to {} options, all numbers or all strings, no two the same, each string at most {} bytes",
+                    crate::control::Choice::MOST_OPTIONS,
+                    thousands(MAX_STATE_TEXT_BYTES)
+                )],
+            ),
+        ),
+        kind(
+            "slider",
+            "a slider from `min` to `max`, with its value beside it; a value out of the range shows at the nearer end \
+             and is not changed, and a move sets a value within the range, on the step",
+            vec![
+                label_field(false, "words above the slider"),
+                value_field("a number", "shows and sets"),
+                field("min", "number", true, "the least value it sets, at its left end"),
+                field("max", "number", true, "the most value it sets, at its right end"),
+                field(
+                    "step",
+                    "number",
+                    false,
+                    "the step between the values it sets, counted from `min`; any value within the range when not \
+                     given",
+                ),
+            ],
+            control_limits(
+                "a number",
+                "`label`",
+                vec!["`min` below `max`, both finite; `step`, when given, above 0".to_owned()],
+            ),
+        ),
+        kind(
+            "number",
+            "the value in a box that the person drags left or right to change it, or clicks to type a number into, \
+             which counts once Enter is pressed or the box is left",
+            vec![
+                label_field(false, "words beside the box"),
+                value_field("a number", "shows and sets"),
+                field("min", "number", false, "the least value it sets; none when not given"),
+                field("max", "number", false, "the most value it sets; none when not given"),
+                field(
+                    "step",
+                    "number",
+                    false,
+                    "the step between the values it sets, counted from `min`, or from 0 without one, and how much a \
+                     drag of one point changes the value; when not given, a drag of one point changes it by 1 and \
+                     any value may be typed",
+                ),
+            ],
+            control_limits(
+                "a number",
+                "`label`",
+                vec![
+                    "`min` and `max` finite, and `min` at most `max` when both are given; `step`, when given, above 0"
+                        .to_owned(),
+                ],
+            ),
+        ),
+        kind(
+            "field",
+            "a box the person types text into, of one line or several; the value follows the text as it is typed",
+            vec![
+                label_field(false, "words above the box"),
+                value_field("a string", "shows and sets"),
+                field(
+                    "lines",
+                    "number",
+                    false,
+                    format!(
+                        "how many lines the box shows, 1 to {}: a box of one line takes no line end, a box of \
+                         several takes them; 1 when not given",
+                        crate::control::Field::MOST_LINES
+                    ),
+                ),
+                label_field(false, "words shown, greyed, while the text is empty")
+                    .renamed("placeholder"),
+            ],
+            control_limits(
+                "a string",
+                "`label` and `placeholder`",
+                vec![
+                    format!("1 to {} `lines`", crate::control::Field::MOST_LINES),
+                    format!(
+                        "the text at most {} bytes, and the board's strings at most {} bytes together: past them the \
+                         box takes no more",
+                        thousands(MAX_STATE_TEXT_BYTES),
+                        thousands(MAX_STATE_BYTES)
+                    ),
+                ],
+            ),
+        ),
+    ]
+}
+
+impl FieldInfo {
+    /// The same field under another name.
+    fn renamed(self, name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            ..self
+        }
+    }
+}
+
+/// Every kind an item can be, in the order of [`Content::KINDS`](crate::Content::KINDS): the four that show what the
+/// agent puts, and the controls the person operates.
 pub fn kinds() -> Vec<KindInfo> {
     let content = bytes(MAX_CONTENT_BYTES);
     let or_hash = "; or `hash` in its place";
@@ -333,6 +666,9 @@ pub fn kinds() -> Vec<KindInfo> {
             ],
         ),
     ]
+    .into_iter()
+    .chain(control_kinds())
+    .collect()
 }
 
 /// The limits of this build by name, each the cap past which a request is refused: the crate's constants without
@@ -353,6 +689,9 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("layout_nodes", count(MAX_LAYOUT_NODES)),
         ("layout_depth", count(MAX_LAYOUT_DEPTH)),
         ("patch_changes", count(MAX_PATCH_CHANGES)),
+        ("state_names", count(MAX_STATE_NAMES)),
+        ("state_bytes", count(MAX_STATE_BYTES)),
+        ("state_text_bytes", count(MAX_STATE_TEXT_BYTES)),
         ("wait_secs", u64::from(MAX_WAIT_SECS)),
         ("answer_secs", u64::from(MAX_ANSWER_SECS)),
         ("id_bytes", count(Id::MAX_LEN)),
@@ -362,25 +701,44 @@ pub fn limits() -> BTreeMap<String, u64> {
     .collect()
 }
 
-/// Every request the canvas of this build answers: the protocol's, in its order, but those it does not answer yet
-/// ([`NOT_YET`]).
+/// Every request the canvas of this build answers when it has a window: the protocol's, in its order, but those it
+/// does not answer yet ([`NOT_YET`]) and those for tests ([`FOR_TESTS`]).
 pub fn answered() -> Vec<&'static str> {
+    answered_when(false)
+}
+
+/// Every request the canvas of this build answers, started for tests or not: the protocol's, in its order, but those
+/// it does not answer yet ([`NOT_YET`]), and those for tests ([`FOR_TESTS`]) unless it was started for tests.
+pub fn answered_when(for_tests: bool) -> Vec<&'static str> {
     Request::COMMANDS
         .iter()
         .copied()
         .filter(|command| NOT_YET.iter().all(|(later, _)| later != command))
+        .filter(|command| for_tests || !FOR_TESTS.contains(command))
         .collect()
 }
 
-/// What the canvas of this build knows: its answer to `describe`.
+/// What the canvas of this build knows: its answer to `describe` when it has a window.
 pub fn description() -> Description {
+    description_when(false)
+}
+
+/// What the canvas of this build knows, as it answers `describe`, started for tests or not: one started for tests
+/// lists the requests for tests among those it answers.
+pub fn description_when(for_tests: bool) -> Description {
     Description {
         build: BUILD.to_owned(),
         protocol: PROTOCOL_VERSION,
-        requests: answered().into_iter().map(str::to_owned).collect(),
+        requests: answered_when(for_tests)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         item: item_fields(),
         kinds: kinds(),
         layout: layout_fields(),
+        apply: apply_fields(),
+        changes: change_fields(),
+        values: value_types(),
         limits: limits(),
     }
 }
@@ -440,6 +798,38 @@ mod tests {
             "table" => {
                 json!({"kind": "table", "columns": ["build", "seconds"], "rows": [["0.26.2", 41]]})
             }
+            "button" => json!({"kind": "button", "label": "Start", "value": "presses"}),
+            "toggle" => json!({"kind": "toggle", "label": "Loop", "value": "looping"}),
+            "choice" => json!({
+                "kind": "choice",
+                "label": "Key",
+                "value": "key",
+                "options": ["C", {"value": "Am", "label": "A minor"}],
+                "style": "list"
+            }),
+            "slider" => json!({
+                "kind": "slider",
+                "label": "Tempo",
+                "value": "bpm",
+                "min": 40,
+                "max": 240,
+                "step": 0.5
+            }),
+            "number" => json!({
+                "kind": "number",
+                "label": "Bars",
+                "value": "bars",
+                "min": 1,
+                "max": 64,
+                "step": 1
+            }),
+            "field" => json!({
+                "kind": "field",
+                "label": "Notes",
+                "value": "notes",
+                "lines": 3,
+                "placeholder": "a note"
+            }),
             _ => panic!("the tests have no content of the kind `{kind}`: add one"),
         }
     }
@@ -452,7 +842,11 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.parse::<crate::ContentHash>().is_ok()),
             "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
             "object" => value.is_object(),
+            "item[]" => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_object)),
             "node[]" => value
                 .as_array()
                 .is_some_and(|nodes| nodes.iter().all(Value::is_object)),
@@ -462,6 +856,11 @@ mod tests {
             "cell[][]" => value
                 .as_array()
                 .is_some_and(|rows| rows.iter().all(Value::is_array)),
+            "option[]" => value.as_array().is_some_and(|options| {
+                options
+                    .iter()
+                    .all(|option| option.is_number() || option.is_string() || option.is_object())
+            }),
             _ => false,
         }
     }
@@ -626,6 +1025,15 @@ mod tests {
                 .cloned()
                 .partition(|field| field.name == "hash");
             check_fields::<Content>(&what, &every_field(&info.kind), &["kind"], &own);
+            // A control holds no content, and so has no `hash`.
+            if crate::Control::KINDS.contains(&info.kind.as_str()) {
+                assert!(hash.is_empty(), "{what}");
+                assert!(
+                    serde_json::from_value::<Content>(by_hash(&info.kind)).is_err(),
+                    "{what}"
+                );
+                continue;
+            }
             // `hash` stands in for the kind's content: a content named by it reads, and writes back with the kind's
             // other fields; beside the content it stands for, it is refused.
             let [hash] = hash.as_slice() else {
@@ -670,7 +1078,13 @@ mod tests {
     fn every_kind_and_field_names_a_build_no_newer_than_this_one() {
         let build = version(BUILD);
         let infos = kinds();
-        let fields: Vec<FieldInfo> = item_fields().into_iter().chain(layout_fields()).collect();
+        let fields: Vec<FieldInfo> = item_fields()
+            .into_iter()
+            .chain(layout_fields())
+            .chain(apply_fields())
+            .chain(change_fields())
+            .chain(value_types())
+            .collect();
         let since = infos
             .iter()
             .map(|info| (info.kind.as_str(), info.since.as_str()))
@@ -754,6 +1168,77 @@ mod tests {
     }
 
     #[test]
+    fn a_board_applys_fields_are_the_ones_the_crate_reads_with_their_types() {
+        // serde names every field of a request it reads when it meets one it does not.
+        let error = serde_json::from_value::<Request>(
+            json!({"command": "board_apply", "board": "plan", "undescribed": 1}),
+        )
+        .unwrap_err()
+        .to_string();
+        let listed: BTreeSet<String> = listed_after(&error, "expected one of ")
+            .into_iter()
+            .collect();
+        let fields = apply_fields();
+        let described: BTreeSet<String> = std::iter::once("board".to_owned())
+            .chain(fields.iter().map(|field| field.name.clone()))
+            .collect();
+        assert_eq!(listed, described);
+        let full = json!({
+            "command": "board_apply",
+            "board": "plan",
+            "title": "The plan",
+            "items": [{"id": "intro", "content": every_field("text")}],
+            "layout": {"item": "intro"},
+            "state": {"bpm": 90},
+            "show": true,
+            "reset_state": true
+        });
+        check_fields::<Request>("a board_apply", &full, &["command", "board"], &fields);
+    }
+
+    #[test]
+    fn a_patchs_changes_are_the_crates_in_its_order_with_their_types() {
+        let fields = change_fields();
+        let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+        assert_eq!(names, crate::Change::NAMES);
+        let samples = [
+            json!({"id": "intro", "content": every_field("text")}),
+            json!("intro"),
+            json!({"item": "intro", "caption": "as of today"}),
+            json!({"item": "intro"}),
+            json!("The plan"),
+            json!({"bpm": 90, "swing": null}),
+        ];
+        for (field, sample) in fields.iter().zip(&samples) {
+            assert!(
+                is_of(sample, &field.r#type),
+                "`{}` is not a {}",
+                field.name,
+                field.r#type
+            );
+            let change = json!({ field.name.as_str(): sample });
+            assert!(
+                serde_json::from_value::<crate::Change>(change.clone()).is_ok(),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_types_of_a_state_value_are_the_crates_with_their_json_types() {
+        let types = value_types();
+        let names: Vec<&str> = types.iter().map(|info| info.name.as_str()).collect();
+        assert_eq!(names, crate::StateType::ALL.map(crate::StateType::name));
+        for (info, sample) in types.iter().zip([json!(90), json!(true), json!("Am")]) {
+            assert!(is_of(&sample, &info.r#type), "{}", info.name);
+            let value: crate::StateValue = serde_json::from_value(sample).unwrap();
+            assert_eq!(value.type_of().name(), info.name);
+        }
+        assert!(types[2].means.contains("65,536"), "{}", types[2].means);
+        assert!(types[2].means.contains("1,048,576"), "{}", types[2].means);
+    }
+
+    #[test]
     fn a_canvas_describes_the_requests_it_answers_with_everything_else_this_crate_says() {
         let described = description();
         assert_eq!(described.build, BUILD);
@@ -771,14 +1256,53 @@ mod tests {
             assert!(!arrives.is_empty());
         }
         assert_eq!(
-            described.requests.len() + NOT_YET.len(),
+            described.requests.len() + NOT_YET.len() + FOR_TESTS.len(),
             Request::COMMANDS.len()
+        );
+        // A canvas started for tests answers the requests for tests too, in the protocol's order, and says all else
+        // as one with a window says it.
+        let for_tests = description_when(true);
+        assert_eq!(for_tests.requests, answered_when(true));
+        assert_eq!(
+            for_tests.requests.len(),
+            described.requests.len() + FOR_TESTS.len()
+        );
+        for command in FOR_TESTS {
+            assert!(
+                Request::COMMANDS.contains(command),
+                "`{command}` is no request"
+            );
+            assert!(
+                for_tests
+                    .requests
+                    .iter()
+                    .any(|answered| answered == command)
+            );
+            assert!(
+                !described
+                    .requests
+                    .iter()
+                    .any(|answered| answered == command)
+            );
+        }
+        assert_eq!(
+            Description {
+                requests: described.requests.clone(),
+                ..for_tests
+            },
+            described
         );
         assert_eq!(described.kinds, kinds());
         assert_eq!(described.item, item_fields());
         assert_eq!(described.layout, layout_fields());
-        assert_eq!(described.limits.len(), 16);
+        assert_eq!(described.apply, apply_fields());
+        assert_eq!(described.changes, change_fields());
+        assert_eq!(described.values, value_types());
+        assert_eq!(described.limits.len(), 19);
         assert_eq!(described.limits["content_bytes"], 16 * 1024 * 1024);
+        assert_eq!(described.limits["state_names"], 1_000);
+        assert_eq!(described.limits["state_text_bytes"], 65_536);
+        assert_eq!(described.limits["state_bytes"], 1_048_576);
         assert_eq!(described.limits["layout_depth"], 32);
         assert_eq!(described.limits["patch_changes"], 1_000);
         assert_eq!(described.limits["id_bytes"], 64);
@@ -793,6 +1317,7 @@ mod tests {
         .unwrap();
         assert_eq!(other.build, "0.0.9");
         assert!(other.kinds.is_empty() && other.limits.is_empty());
+        assert!(other.apply.is_empty() && other.changes.is_empty() && other.values.is_empty());
         // A limit in a shape this build does not read is passed over, and the rest of the description reads.
         let shaped: Description = serde_json::from_value(json!({
             "build": "0.9.0",

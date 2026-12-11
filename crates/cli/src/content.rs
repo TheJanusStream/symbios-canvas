@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
-    Bytes, Cell, Code, Content, ContentHash, Failure, Kind, MAX_CONTENT_BYTES,
+    Bytes, Cell, Code, Content, ContentHash, Control, Failure, Kind, MAX_CONTENT_BYTES,
     MAX_SMALL_LINE_BYTES, Node, StoredTable, describe,
 };
 
@@ -17,9 +17,9 @@ use crate::Env;
 use crate::known::{self, Described};
 
 /// What `canvas item put` reads each kind from, and the options it takes for it besides `--title` and `--caption`,
-/// in the order of [`Content::KINDS`]. `canvas content put` reads a kind from the same, and `--hash` names one the
-/// canvas's store holds in place of any ([`NAMED`]). The rest of what `canvas kinds` says comes from the protocol
-/// crate.
+/// in the order of [`Content::KINDS`], but the controls, which no file holds ([`CONTROL_FROM`]). `canvas content
+/// put` reads a kind from the same, and `--hash` names one the canvas's store holds in place of any ([`NAMED`]).
+/// The rest of what `canvas kinds` says comes from the protocol crate.
 const KINDS: [(&str, &str, &[&str]); 4] = [
     ("text", "a UTF-8 text file, or stdin", &[]),
     ("markdown", "a UTF-8 Markdown file, or stdin", &[]),
@@ -31,6 +31,11 @@ const KINDS: [(&str, &str, &[&str]); 4] = [
     ),
 ];
 
+/// What `canvas kinds` gives as the `from` of a control, which has no `options`: no file holds one, and only a
+/// document or a patch puts one.
+const CONTROL_FROM: &str = "its fields, in an item's content, in a document (`canvas board apply`) or a patch's `put` \
+                            (`canvas board patch`): no file holds a control, and `canvas item put` puts none";
+
 /// What `canvas kinds` adds to the `from` of each kind that has the field `hash`: the content can be one the store
 /// holds.
 const NAMED: &str = "; or, with --hash, a content of the kind that the canvas's store holds, as `canvas content put` \
@@ -39,8 +44,9 @@ const NAMED: &str = "; or, with --hash, a content of the kind that the canvas's 
 /// `canvas kinds`: what the canvas knows, as `described` gives it: the running canvas's description, or, when none
 /// describes itself, that of the canvas that came with this command line, with a note that says why. A description
 /// holds the requests the canvas answers, the fields of an item, every kind an item can be with what it shows, its
-/// fields and their types, its limits and the first build that has it, the fields of a layout's node, and the
-/// canvas's limits. The command line adds to each kind what `canvas item put` reads it from and the options it
+/// fields and their types, its limits and the first build that has it, the fields of a layout's node, the fields of
+/// a `board_apply`, the changes of a `board_patch`, the types of a value of a board's state, and the canvas's
+/// limits. The command line adds to each kind what `canvas item put` reads it from and the options it
 /// takes, joined by the kind's name, so that a kind it has no reading of, as a newer canvas's may be, comes without
 /// them; and to the running canvas's description, what only the command line knows ([`known::known_only_here`]).
 pub fn kinds(described: &Described) -> Value {
@@ -86,6 +92,8 @@ pub fn kinds(described: &Described) -> Value {
                 };
                 described["from"] = json!(format!("{from}{named}"));
                 described["options"] = json!(options);
+            } else if Control::KINDS.contains(&info.kind.as_str()) {
+                described["from"] = json!(CONTROL_FROM);
             }
             described
         })
@@ -97,17 +105,22 @@ pub fn kinds(described: &Described) -> Value {
         "protocol": description.protocol,
         "about": "what the canvas knows: the running one's, as it describes itself, or the one's that came with this \
                   command line when none does, as `described_by` says, with a `note` that says why. `requests` are \
-                  the requests it answers; `item` and each kind's `fields` are the JSON of an `item_put` call, and \
-                  `layout` the keys of a layout's node; `limits` are its caps by name. `from` and `options` say how \
-                  `canvas item put` reads a kind, and a kind without them is one this command line cannot put. A kind \
-                  or a field is in a canvas from the build its `since` names on. `only_command_line_knows` lists \
-                  what this command line has that the running canvas lacks: `canvas restart` starts the canvas that \
-                  came with this command line, which has it, and while boards are in use, a restart is the person's \
-                  call",
+                  the requests it answers; `item` and each kind's `fields` are the JSON of an `item_put` call, \
+                  `layout` the keys of a layout's node, `apply` the fields of a `board_apply` beside its board, \
+                  `changes` the changes of a `board_patch`, and `values` the types of a value of a board's state; \
+                  `limits` are its caps by name. `from` says what the command line reads a kind from, and `options` \
+                  what `canvas item put` takes for it; a control has no `options`, as only a document or a patch puts \
+                  one, and a kind with neither is one this command line cannot put. A kind or a field is in a canvas \
+                  from the build its `since` names on. `only_command_line_knows` lists what this command line has \
+                  that the running canvas lacks: `canvas restart` starts the canvas that came with this command line, \
+                  which has it, and while boards are in use, a restart is the person's call",
         "requests": description.requests,
         "item": description.item,
         "kinds": kinds,
         "layout": description.layout,
+        "apply": description.apply,
+        "changes": description.changes,
+        "values": description.values,
         "limits": description.limits,
     });
     match note {
@@ -233,8 +246,16 @@ pub fn named(kind: &str, hash: &str, alt: Option<&str>) -> Result<Content, Failu
     })
 }
 
-/// Whether `kind` is one, and `alt`, which is for an image only, fits it.
+/// Whether `kind` is one that a file holds, and `alt`, which is for an image only, fits it: a control is in no file.
 fn check_kind(kind: &str, alt: Option<&str>) -> Result<(), Failure> {
+    if Control::KINDS.contains(&kind) {
+        return Err(Failure::new(
+            Code::BadArguments,
+            format!("a {kind} is a control, which no file holds"),
+            "give a control its fields in an item's content, in a document (`canvas board apply`) or a patch \
+             (`canvas board patch`); `canvas kinds` lists them",
+        ));
+    }
     if !Content::KINDS.contains(&kind) {
         return Err(Failure::new(
             Code::BadArguments,
@@ -548,16 +569,18 @@ mod tests {
             .collect();
 
         assert_eq!(names, Content::KINDS);
-        // The command line reads every kind the protocol has, and no other.
+        // The command line reads every kind the protocol has from a file but the controls, and no other.
         let own: Vec<&str> = KINDS.iter().map(|(kind, ..)| *kind).collect();
-        assert_eq!(own, Content::KINDS);
-        assert!(
-            listed["kinds"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|kind| kind["from"].is_string() && kind["options"].is_array())
-        );
+        let files: Vec<&str> = Content::KINDS
+            .into_iter()
+            .filter(|kind| !Control::KINDS.contains(kind))
+            .collect();
+        assert_eq!(own, files);
+        for kind in listed["kinds"].as_array().unwrap() {
+            let control = Control::KINDS.contains(&kind["kind"].as_str().unwrap());
+            assert!(kind["from"].is_string(), "{kind}");
+            assert_eq!(kind["options"].is_array(), !control, "{kind}");
+        }
         assert_eq!(
             listed["kinds"][2]["options"],
             json!(["--title", "--caption", "--alt"])
@@ -582,8 +605,31 @@ mod tests {
         let old = froms(&kinds(&Described::Canvas(before)));
         let own = froms(&kinds(&Described::NoCanvas));
 
-        assert_eq!(old.len(), 4);
+        assert_eq!(old.len(), Content::KINDS.len());
         assert!(old.iter().all(|from| !from.contains("--hash")), "{old:?}");
-        assert!(own.iter().all(|from| from.ends_with(NAMED)), "{own:?}");
+        assert!(
+            own.iter()
+                .all(|from| from.ends_with(NAMED) || from == CONTROL_FROM),
+            "{own:?}"
+        );
+        assert_eq!(own.iter().filter(|from| *from == CONTROL_FROM).count(), 6);
+    }
+
+    #[test]
+    fn a_control_is_put_by_a_document_or_a_patch_and_no_file_or_hash_holds_one() {
+        let env = Env::default();
+        for kind in Control::KINDS {
+            let from_file = load(kind, Some("/nowhere/at/all"), None, &env).unwrap_err();
+            let by_hash = named(kind, "4a7d1ed414474e40c3b2a19f0e5d6c7b", None).unwrap_err();
+            for failure in [from_file, by_hash] {
+                assert_eq!(failure.code, Code::BadArguments, "{kind}");
+                assert!(failure.message.contains("control"), "{}", failure.message);
+                assert!(
+                    failure.hint.contains("canvas board apply"),
+                    "{}",
+                    failure.hint
+                );
+            }
+        }
     }
 }

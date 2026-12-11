@@ -6,6 +6,7 @@ use std::fmt;
 use serde::de::{self, DeserializeSeed, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::control::{Button, ChoiceOption, ChoiceStyle, Control, Field, Number, Slider, Toggle};
 use crate::{
     Bytes, Code, ContentHash, Failure, Id, MAX_CONTENT_BYTES, MAX_LABEL_BYTES, MAX_TABLE_CELLS,
     MAX_TABLE_COLUMNS,
@@ -29,7 +30,8 @@ pub struct Item {
 }
 
 impl Item {
-    /// Whether its words keep to [`MAX_LABEL_BYTES`]: its title, its caption, and an image's `alt`.
+    /// Whether its words keep to [`MAX_LABEL_BYTES`]: its title, its caption, an image's `alt`, and a control's
+    /// words ([`Control::check_labels`]).
     pub fn check_labels(&self) -> Result<(), Failure> {
         let alt = match &self.content {
             Content::Image { alt, .. } | Content::Stored { alt, .. } => alt.as_deref(),
@@ -43,6 +45,9 @@ impl Item {
             if let Some(label) = label {
                 check_label(what, label)?;
             }
+        }
+        if let Content::Control(control) = &self.content {
+            control.check_labels()?;
         }
         Ok(())
     }
@@ -66,7 +71,7 @@ pub fn check_label(what: &str, label: &str) -> Result<(), Failure> {
 }
 
 /// What an item shows, by its `kind`: the content itself, or, in place of the kind's own field, the `hash` of a
-/// content the canvas's store holds ([`Content::Stored`]).
+/// content the canvas's store holds ([`Content::Stored`]); or a control the person operates ([`Control`]).
 ///
 /// It is read through a flat shape of every kind's fields, so that serde reads a large table straight into place
 /// rather than copying it into a tree first, as it does for an enum whose tag decides its shape. A table's columns
@@ -112,6 +117,9 @@ pub enum Content {
         /// For an image, words that stand in for it where it cannot be seen.
         alt: Option<String>,
     },
+    /// A control the person operates, which shows a value of the board's state and changes it. It has no content
+    /// for the store: the board holds it as it is put.
+    Control(Control),
 }
 
 impl Serialize for Content {
@@ -135,6 +143,7 @@ impl Serialize for Content {
                 flat.hash = Some(hash);
                 flat.alt = alt.as_deref();
             }
+            Self::Control(control) => return control.serialize(serializer),
         }
         flat.serialize(serializer)
     }
@@ -172,11 +181,34 @@ pub enum Kind {
     Image,
     /// A table.
     Table,
+    /// A button, a control.
+    Button,
+    /// A toggle, a control.
+    Toggle,
+    /// A choice, a control.
+    Choice,
+    /// A slider, a control.
+    Slider,
+    /// A number, a control.
+    Number,
+    /// A text field, a control.
+    Field,
 }
 
 impl Kind {
     /// Every kind, in the order of [`Content::KINDS`].
-    pub const ALL: [Self; 4] = [Self::Text, Self::Markdown, Self::Image, Self::Table];
+    pub const ALL: [Self; 10] = [
+        Self::Text,
+        Self::Markdown,
+        Self::Image,
+        Self::Table,
+        Self::Button,
+        Self::Toggle,
+        Self::Choice,
+        Self::Slider,
+        Self::Number,
+        Self::Field,
+    ];
 
     /// The kind's name, as `kind` carries it.
     pub fn name(self) -> &'static str {
@@ -185,6 +217,12 @@ impl Kind {
             Self::Markdown => "markdown",
             Self::Image => "image",
             Self::Table => "table",
+            Self::Button => "button",
+            Self::Toggle => "toggle",
+            Self::Choice => "choice",
+            Self::Slider => "slider",
+            Self::Number => "number",
+            Self::Field => "field",
         }
     }
 
@@ -192,11 +230,20 @@ impl Kind {
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
+
+    /// Whether it is a control, which the person operates and the store holds no content of
+    /// ([`Control::KINDS`]).
+    pub fn is_control(self) -> bool {
+        Control::KINDS.contains(&self.name())
+    }
 }
 
 impl Content {
-    /// Every kind's name, as `kind` carries it.
-    pub const KINDS: [&'static str; 4] = ["text", "markdown", "image", "table"];
+    /// Every kind's name, as `kind` carries it: the four kinds of content, then the controls ([`Control::KINDS`]).
+    pub const KINDS: [&'static str; 10] = [
+        "text", "markdown", "image", "table", "button", "toggle", "choice", "slider", "number",
+        "field",
+    ];
 
     /// The kind's name, as `kind` carries it.
     pub fn kind(&self) -> &'static str {
@@ -206,15 +253,18 @@ impl Content {
             Self::Image { .. } => "image",
             Self::Table { .. } => "table",
             Self::Stored { kind, .. } => kind.name(),
+            Self::Control(control) => control.kind(),
         }
     }
 
     /// Whether the canvas can show this: no content past [`MAX_CONTENT_BYTES`], an image in a format it reads, a
-    /// table whose rows and columns agree and that keeps to [`MAX_TABLE_COLUMNS`] and [`MAX_TABLE_CELLS`]. A content
-    /// named by its hash is checked by the canvas, from its store, when an item names it.
+    /// table whose rows and columns agree and that keeps to [`MAX_TABLE_COLUMNS`] and [`MAX_TABLE_CELLS`], a control
+    /// as [`Control::check`] checks it. A content named by its hash is checked by the canvas, from its store, when an
+    /// item names it.
     pub fn check(&self) -> Result<(), Failure> {
         match self {
             Self::Stored { .. } => Ok(()),
+            Self::Control(control) => control.check(),
             _ => self.stored().map(drop),
         }
     }
@@ -222,7 +272,7 @@ impl Content {
     /// The content as the canvas keeps it, once [checked](Content::check): the bytes a held item's `hash` names
     /// and its `size` counts. A text's or a Markdown source's UTF-8, an image's file, and a table as the JSON object
     /// of its `columns` and `rows` ([`StoredTable`]). A content named by its hash carries no bytes: the store holds
-    /// them, and asking for them here is a bug.
+    /// them, and asking for them here is a bug; and so is asking for a control's, which has none.
     pub fn stored(&self) -> Result<Cow<'_, [u8]>, Failure> {
         let stored = match self {
             Self::Text { text } => Cow::Borrowed(text.as_bytes()),
@@ -254,6 +304,16 @@ impl Content {
                     Code::Internal,
                     format!(
                         "the content `{hash}` is named by its hash, and its bytes are in the canvas's store"
+                    ),
+                    "this is a bug: report it with the call",
+                ));
+            }
+            Self::Control(control) => {
+                return Err(Failure::new(
+                    Code::Internal,
+                    format!(
+                        "a {} is a control, which the board holds as it is put, and has no content for the store",
+                        control.kind()
                     ),
                     "this is a bug: report it with the call",
                 ));
@@ -419,7 +479,7 @@ pub fn table_cap_failure(error: &serde_json::Error) -> Option<Failure> {
 }
 
 /// The flat shape [`Content`] is read through: the kind, and every kind's fields, of which the kind's own must be
-/// there and no other: its content, or `hash` in its place.
+/// there and no other: its content, or `hash` in its place; or a control's fields.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContentWire {
@@ -438,6 +498,24 @@ struct ContentWire {
     rows: Option<Vec<Vec<Cell>>>,
     #[serde(default)]
     hash: Option<ContentHash>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    value: Option<Id>,
+    #[serde(default)]
+    options: Option<Vec<ChoiceOption>>,
+    #[serde(default)]
+    style: Option<ChoiceStyle>,
+    #[serde(default)]
+    min: Option<f64>,
+    #[serde(default)]
+    max: Option<f64>,
+    #[serde(default)]
+    step: Option<f64>,
+    #[serde(default)]
+    lines: Option<u32>,
+    #[serde(default)]
+    placeholder: Option<String>,
 }
 
 impl TryFrom<ContentWire> for Content {
@@ -453,13 +531,27 @@ impl TryFrom<ContentWire> for Content {
             ("rows", wire.rows.is_some()),
             ("hash", wire.hash.is_some()),
             ("alt", wire.alt.is_some()),
+            ("label", wire.label.is_some()),
+            ("value", wire.value.is_some()),
+            ("options", wire.options.is_some()),
+            ("style", wire.style.is_some()),
+            ("min", wire.min.is_some()),
+            ("max", wire.max.is_some()),
+            ("step", wire.step.is_some()),
+            ("lines", wire.lines.is_some()),
+            ("placeholder", wire.placeholder.is_some()),
         ];
-        // The kind's own fields, those that carry its content first, in the order `describe` lists them.
+        // The kind's own fields, those that carry its content first, in the order `describe` lists them. A control
+        // carries no content: its fields are all its own.
         let (carry, own): (&[&str], &[&str]) = match wire.kind {
             Kind::Text => (&["text"], &["text", "hash"]),
             Kind::Markdown => (&["markdown"], &["markdown", "hash"]),
             Kind::Image => (&["image"], &["image", "hash", "alt"]),
             Kind::Table => (&["columns", "rows"], &["columns", "rows", "hash"]),
+            Kind::Button | Kind::Toggle => (&[], &["label", "value"]),
+            Kind::Choice => (&[], &["label", "value", "options", "style"]),
+            Kind::Slider | Kind::Number => (&[], &["label", "value", "min", "max", "step"]),
+            Kind::Field => (&[], &["label", "value", "lines", "placeholder"]),
         };
         if let Some((field, _)) = present
             .iter()
@@ -469,6 +561,9 @@ impl TryFrom<ContentWire> for Content {
                 "a {name} item has no `{field}`; its fields are {}",
                 own.join(", ")
             ));
+        }
+        if wire.kind.is_control() {
+            return control(wire).map(Self::Control);
         }
         let carried = carry
             .iter()
@@ -512,8 +607,64 @@ impl TryFrom<ContentWire> for Content {
                 columns: wire.columns.ok_or_else(|| missing("columns"))?,
                 rows: wire.rows.ok_or_else(|| missing("rows"))?,
             },
+            // Read above, as a control.
+            Kind::Button
+            | Kind::Toggle
+            | Kind::Choice
+            | Kind::Slider
+            | Kind::Number
+            | Kind::Field => {
+                return Err(format!("a {name} item is a control, and has no content"));
+            }
         })
     }
+}
+
+/// A control read from the flat shape, its own fields checked already: each it needs must be there.
+fn control(wire: ContentWire) -> Result<Control, String> {
+    let name = wire.kind.name();
+    let missing = |field: &str| format!("a {name} item needs `{field}`");
+    let label = wire.label;
+    if wire.kind == Kind::Button && label.is_none() {
+        return Err(missing("label"));
+    }
+    let value = wire.value.ok_or_else(|| missing("value"))?;
+    Ok(match wire.kind {
+        Kind::Button => Control::Button(Button {
+            label: label.unwrap_or_default(),
+            value,
+        }),
+        Kind::Toggle => Control::Toggle(Toggle { label, value }),
+        Kind::Choice => Control::Choice(crate::control::Choice {
+            label,
+            value,
+            options: wire.options.ok_or_else(|| missing("options"))?,
+            style: wire.style,
+        }),
+        Kind::Slider => Control::Slider(Slider {
+            label,
+            value,
+            min: wire.min.ok_or_else(|| missing("min"))?,
+            max: wire.max.ok_or_else(|| missing("max"))?,
+            step: wire.step,
+        }),
+        Kind::Number => Control::Number(Number {
+            label,
+            value,
+            min: wire.min,
+            max: wire.max,
+            step: wire.step,
+        }),
+        Kind::Field => Control::Field(Field {
+            label,
+            value,
+            lines: wire.lines,
+            placeholder: wire.placeholder,
+        }),
+        Kind::Text | Kind::Markdown | Kind::Image | Kind::Table => {
+            return Err(format!("a {name} item is no control"));
+        }
+    })
 }
 
 /// A table's columns, read with their count capped.
@@ -733,7 +884,7 @@ pub struct HeldItem {
 }
 
 /// What a held item shows, by its `kind`: the canvas's copy of the content, named by a hash of it, with its size,
-/// and what else describes it.
+/// and what else describes it; or a control, as it was put.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HeldContent {
@@ -778,6 +929,9 @@ pub enum HeldContent {
         /// How many rows it has.
         rows: u64,
     },
+    /// A control, held as it was put, its `kind` its own: read when the content is of none of the kinds above.
+    #[serde(untagged)]
+    Control(Control),
 }
 
 impl HeldContent {
@@ -788,6 +942,7 @@ impl HeldContent {
             Self::Markdown { .. } => "markdown",
             Self::Image { .. } => "image",
             Self::Table { .. } => "table",
+            Self::Control(control) => control.kind(),
         }
     }
 }
@@ -1284,7 +1439,20 @@ mod tests {
                 columns: vec![],
                 rows: vec![],
             },
-        ];
+        ]
+        .into_iter()
+        .chain(
+            [
+                json!({"kind": "button", "label": "Go", "value": "n"}),
+                json!({"kind": "toggle", "value": "on"}),
+                json!({"kind": "choice", "value": "k", "options": ["A"]}),
+                json!({"kind": "slider", "value": "v", "min": 0, "max": 1}),
+                json!({"kind": "number", "value": "v"}),
+                json!({"kind": "field", "value": "t"}),
+            ]
+            .map(|wire| serde_json::from_value::<Content>(wire).unwrap()),
+        )
+        .collect::<Vec<_>>();
         let kinds: Vec<&str> = samples.iter().map(Content::kind).collect();
         assert_eq!(kinds, Content::KINDS);
         for sample in samples {

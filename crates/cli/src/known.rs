@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 use symbios_canvas_protocol::describe::{self, Description, FieldInfo};
-use symbios_canvas_protocol::{Answer, Call, Change, Code, Failure, Item, Node, Request};
+use symbios_canvas_protocol::{
+    Answer, Call, Change, Code, Failure, Item, Node, Request, StateValue,
+};
 
 use crate::client;
 
@@ -62,36 +64,72 @@ fn describe_within(socket: &Path, within: Duration) -> Described {
 }
 
 /// What `call` uses that `canvas` does not have, each named once for a message: its request; for an `item_put`, the
-/// item's fields, its content's kind and that kind's fields; for a `board_apply`, the same of each item, and the keys
-/// its layout's nodes use; for a `board_patch`, the same of each item it puts and each layout it sets; for a
-/// `layout_set`, the keys its nodes use. Each is read from the call as it goes out, so
-/// nothing the canvas reads goes unchecked. A list the description leaves empty says nothing, as a description of
-/// another build may lack it, and is not checked against.
+/// item's fields, its content's kind and that kind's fields; for a `board_apply`, its own fields, the same of each
+/// item, the keys its layout's nodes use, and the types of its state's starting values; for a `board_patch`, each
+/// change's key, the same of each item it puts and each layout it sets, and the types of the starting values it
+/// declares; for a `layout_set`, the keys its nodes use; for a `state_set`, the types of its values. Each is read from
+/// the call as it goes out, so nothing the canvas reads goes unchecked. A list the description leaves empty says
+/// nothing, as a description of another build may lack it, and is not checked against.
+///
+/// A canvas from before a board's state describes neither the fields of a `board_apply` nor the changes of a
+/// `board_patch`, so where its requests lack `state_set`, which came with the state, a `board_apply`'s `state` and
+/// `reset_state` and a patch's `state` change are what it lacks.
 pub fn missing(call: &Call, canvas: &Description) -> Vec<String> {
     let command = call.request.command();
     if !canvas.requests.is_empty() && !canvas.requests.iter().any(|known| known == command) {
         return vec![format!("the request `{command}`")];
     }
+    let stateless =
+        !canvas.requests.is_empty() && !canvas.requests.iter().any(|known| known == "state_set");
     let mut lacks = Vec::new();
     match &call.request {
         Request::ItemPut { item, .. } => item_lacks(item, canvas, &mut lacks),
-        Request::BoardApply { items, layout, .. } => {
+        Request::BoardApply {
+            items,
+            layout,
+            state,
+            reset_state,
+            ..
+        } => {
+            fields_lack(
+                &call.request,
+                &canvas.apply,
+                "field",
+                "board_apply",
+                &mut lacks,
+            );
+            if stateless {
+                for (field, sent) in [("reset_state", *reset_state), ("state", !state.is_empty())] {
+                    if sent {
+                        push_once(&mut lacks, format!("the field `{field}` of `board_apply`"));
+                    }
+                }
+            }
             for item in items {
                 item_lacks(item, canvas, &mut lacks);
             }
             if let Some(layout) = layout {
                 layout_lacks(layout, canvas, &mut lacks);
             }
+            values_lack(state.values(), canvas, &mut lacks);
         }
         Request::BoardPatch { changes, .. } => {
             for change in changes {
+                fields_lack(change, &canvas.changes, "change", "board_patch", &mut lacks);
+                if stateless && matches!(change, Change::State(_)) {
+                    push_once(&mut lacks, "the change `state` of `board_patch`".to_owned());
+                }
                 match change {
                     Change::Put(item) => item_lacks(item, canvas, &mut lacks),
                     Change::Layout(Some(layout)) => layout_lacks(layout, canvas, &mut lacks),
+                    Change::State(names) => {
+                        values_lack(names.values().flatten(), canvas, &mut lacks)
+                    }
                     _ => {}
                 }
             }
         }
+        Request::StateSet { values, .. } => values_lack(values.values(), canvas, &mut lacks),
         Request::LayoutSet {
             layout: Some(layout),
             ..
@@ -131,6 +169,42 @@ fn item_lacks(item: &Item, canvas: &Description, lacks: &mut Vec<String>) {
     }
 }
 
+/// The keys of `sent`, a request of `command` or one of its changes, as `what` names them, that `fields`, the canvas's
+/// list of them, lacks, added to `lacks`: `command` and `board`, which every request has, are not looked up.
+fn fields_lack(
+    sent: &impl serde::Serialize,
+    fields: &[FieldInfo],
+    what: &str,
+    command: &str,
+    lacks: &mut Vec<String>,
+) {
+    let Ok(Value::Object(sent)) = serde_json::to_value(sent) else {
+        return;
+    };
+    for key in sent
+        .keys()
+        .filter(|key| !matches!(key.as_str(), "command" | "board"))
+    {
+        if lacks_field(fields, key) {
+            push_once(lacks, format!("the {what} `{key}` of `{command}`"));
+        }
+    }
+}
+
+/// The types of `values`, values of a board's state, that `canvas` lacks, added to `lacks`.
+fn values_lack<'v>(
+    values: impl IntoIterator<Item = &'v StateValue>,
+    canvas: &Description,
+    lacks: &mut Vec<String>,
+) {
+    for value in values {
+        let name = value.type_of().name();
+        if lacks_field(&canvas.values, name) {
+            push_once(lacks, format!("the type `{name}` of a state value"));
+        }
+    }
+}
+
 /// The keys of `layout`'s nodes that `canvas` lacks, added to `lacks`.
 fn layout_lacks(layout: &Node, canvas: &Description, lacks: &mut Vec<String>) {
     let Ok(sent) = serde_json::to_value(layout) else {
@@ -153,8 +227,9 @@ fn push_once(lacks: &mut Vec<String>, lack: String) {
 }
 
 /// What this command line's build knows that `canvas` lacks, each named as [`missing`] names it: the requests its
-/// canvas answers, the fields of an item, the kinds and each kind's fields, and the keys of a layout's node. A list
-/// the description leaves empty is not checked against, as there.
+/// canvas answers, the fields of an item, the kinds and each kind's fields, the keys of a layout's node, the fields of
+/// a `board_apply`, the changes of a `board_patch`, and the types of a state value. A list the description leaves
+/// empty is not checked against, as there.
 pub fn known_only_here(canvas: &Description) -> Vec<String> {
     let own = describe::description();
     let mut lacks = Vec::new();
@@ -191,6 +266,21 @@ pub fn known_only_here(canvas: &Description) -> Vec<String> {
     for field in &own.layout {
         if lacks_field(&canvas.layout, &field.name) {
             lacks.push(format!("the layout's key `{}`", field.name));
+        }
+    }
+    for (own, theirs, what, command) in [
+        (&own.apply, &canvas.apply, "field", "board_apply"),
+        (&own.changes, &canvas.changes, "change", "board_patch"),
+    ] {
+        for field in own {
+            if lacks_field(theirs, &field.name) {
+                lacks.push(format!("the {what} `{}` of `{command}`", field.name));
+            }
+        }
+    }
+    for field in &own.values {
+        if lacks_field(&canvas.values, &field.name) {
+            lacks.push(format!("the type `{}` of a state value", field.name));
         }
     }
     lacks
@@ -426,6 +516,113 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn board_state_used_on_a_canvas_that_lacks_it_is_named_and_one_from_before_its_lists_lacks_it_by_its_requests()
+     {
+        use symbios_canvas_protocol::{State, StateValue};
+
+        let id = |name: &str| Id::new(name).unwrap();
+        // A canvas that has the lists, without what board state adds to them, and one from before the lists.
+        let mut without = describe::description();
+        without.build = "0.0.9".into();
+        without
+            .requests
+            .retain(|command| !command.starts_with("state_"));
+        without.apply.retain(|field| !field.name.contains("state"));
+        without.changes.retain(|field| field.name != "state");
+        without.values.retain(|info| info.name != "text");
+        let mut before = without.clone();
+        before.apply.clear();
+        before.changes.clear();
+        before.values.clear();
+        let call = |request| Call::new(Some(id("s1")), request);
+        let apply = call(Request::BoardApply {
+            board: id("song"),
+            title: None,
+            items: vec![],
+            layout: None,
+            state: State::from([
+                (id("bpm"), StateValue::Number(90.0)),
+                (id("key"), StateValue::Text("Am".into())),
+            ]),
+            show: false,
+            reset_state: true,
+        });
+        let patch = call(Request::BoardPatch {
+            board: id("song"),
+            changes: vec![Change::State(std::collections::BTreeMap::from([(
+                id("key"),
+                Some(StateValue::Text("C".into())),
+            )]))],
+            show: false,
+        });
+        let set = call(Request::StateSet {
+            board: id("song"),
+            values: State::from([(id("bpm"), StateValue::Number(120.0))]),
+        });
+        let get = call(Request::StateGet {
+            board: id("song"),
+            names: vec![],
+        });
+
+        // A request's fields are named in the order of their keys.
+        assert_eq!(
+            missing(&apply, &without),
+            [
+                "the field `reset_state` of `board_apply`",
+                "the field `state` of `board_apply`",
+                "the type `text` of a state value"
+            ]
+        );
+        assert_eq!(
+            missing(&patch, &without),
+            [
+                "the change `state` of `board_patch`",
+                "the type `text` of a state value"
+            ]
+        );
+        assert_eq!(missing(&set, &without), ["the request `state_set`"]);
+        assert_eq!(missing(&get, &without), ["the request `state_get`"]);
+        // Its requests without `state_set` say that it has no state, which its lists cannot.
+        assert_eq!(
+            missing(&apply, &before),
+            [
+                "the field `reset_state` of `board_apply`",
+                "the field `state` of `board_apply`"
+            ]
+        );
+        assert_eq!(
+            missing(&patch, &before),
+            ["the change `state` of `board_patch`"]
+        );
+        assert_eq!(missing(&get, &before), ["the request `state_get`"]);
+        let mut plain = before.clone();
+        plain.requests.clear();
+        assert!(
+            missing(&apply, &plain).is_empty(),
+            "a description without requests says nothing"
+        );
+        let own = describe::description();
+        for call in [&apply, &patch, &set, &get] {
+            assert!(missing(call, &own).is_empty(), "{call:?}");
+        }
+        assert_eq!(
+            known_only_here(&without),
+            [
+                "the request `state_get`",
+                "the request `state_set`",
+                "the field `state` of `board_apply`",
+                "the field `reset_state` of `board_apply`",
+                "the change `state` of `board_patch`",
+                "the type `text` of a state value"
+            ]
+        );
+        assert_eq!(
+            known_only_here(&before),
+            ["the request `state_get`", "the request `state_set`"]
+        );
+    }
+
+    #[test]
     fn what_a_call_uses_that_the_canvas_lacks_is_named_from_the_call_as_it_goes_out() {
         let canvas = lesser();
         let table = put(
@@ -570,7 +767,9 @@ pub(crate) mod tests {
                 title: None,
                 items: vec![table("one"), image, table("two")],
                 layout: Some(layout),
+                state: symbios_canvas_protocol::State::new(),
                 show: false,
+                reset_state: false,
             },
         );
 
@@ -689,6 +888,80 @@ pub(crate) mod tests {
                 && older.hint.contains("person's call"),
             "{}",
             older.hint
+        );
+    }
+
+    #[test]
+    fn board_state_sent_to_a_canvas_of_the_same_build_from_before_the_state_becomes_older_canvas() {
+        use symbios_canvas_protocol::{State, StateValue};
+
+        let id = |name: &str| Id::new(name).unwrap();
+        // A canvas built before the state, of the build number this command line has: without `state_get` and
+        // `state_set`, and without the lists of a `board_apply`'s fields, a patch's changes and the state's types.
+        let mut before = describe::description();
+        before
+            .requests
+            .retain(|command| !command.starts_with("state_"));
+        before.apply.clear();
+        before.changes.clear();
+        before.values.clear();
+        let apply = |state: State, reset_state| {
+            Call::new(
+                Some(id("s1")),
+                Request::BoardApply {
+                    board: id("song"),
+                    title: None,
+                    items: vec![],
+                    layout: None,
+                    state,
+                    show: false,
+                    reset_state,
+                },
+            )
+        };
+        let unread = Failure::new(Code::BadRequest, "unknown field `state`", "h");
+
+        let stated = lacking_from(
+            "lacks-state",
+            &before,
+            &apply(State::from([(id("bpm"), StateValue::Number(90.0))]), false),
+            &unread,
+        )
+        .unwrap();
+        let reset =
+            lacking_from("lacks-reset", &before, &apply(State::new(), true), &unread).unwrap();
+        let plain = lacking_from(
+            "lacks-nothing",
+            &before,
+            &apply(State::new(), false),
+            &unread,
+        );
+
+        assert_eq!(stated.code, Code::OlderCanvas);
+        assert!(
+            stated
+                .message
+                .contains(&format!("build {}", describe::BUILD))
+                && stated
+                    .message
+                    .contains("lacks what this call uses: the field `state` of `board_apply`")
+                && stated
+                    .message
+                    .ends_with("; it answered: unknown field `state`"),
+            "{}",
+            stated.message
+        );
+        assert!(stated.hint.contains("canvas restart"), "{}", stated.hint);
+        assert!(
+            reset
+                .message
+                .contains("the field `reset_state` of `board_apply`"),
+            "{}",
+            reset.message
+        );
+        assert_eq!(
+            plain, None,
+            "a call without state uses nothing the canvas lacks"
         );
     }
 

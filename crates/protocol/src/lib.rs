@@ -21,6 +21,16 @@
 //!   document as a whole, for the canvas and the command line alike.
 //! - A board changes in one call too: `board_patch` carries a list of small changes, each a [`Change`], applied in
 //!   their order, together or not at all, as one revision; a patch with problems is refused so as well.
+//! - A board holds named values, its [`State`]: each a [`StateValue`], a number, true or false, or text. Its
+//!   document declares each name with its starting value, `state_get` and `state_set` read and set them, and they
+//!   are kept on disk beside the board, never as revisions. [`state_problems`] checks a document's state, as
+//!   [`document_problems`] checks the rest.
+//! - Some items are controls the person operates, each a [`Control`]: a button, a toggle, a choice, a slider, a
+//!   number or a text field. A control shows a value of its board's state and changes it, in the frame the person
+//!   touches it, without the agent; the value it names must be one the state declares, of its type
+//!   ([`control_problems`]).
+//! - A canvas started for tests takes input in the person's place, `stand_in`, each a [`Step`]: a click, a drag, text
+//!   typed or a key. No other canvas takes it.
 //! - An [`Event`] is something the person did on a board. Events serialize and never deserialize, so no request
 //!   can carry one, and no client can make one up.
 //! - The socket is at [`socket_path`], and the canvas that listens there holds the lock at [`lock_path`] while it
@@ -30,6 +40,7 @@
 
 mod answer;
 mod bytes;
+pub mod control;
 pub mod describe;
 mod document;
 mod event;
@@ -42,9 +53,12 @@ mod patch;
 mod place;
 mod reply;
 mod request;
+mod stand_in;
+mod state;
 
 pub use answer::{Answer, Code, Failure, Problem};
 pub use bytes::Bytes;
+pub use control::{Control, Shows, control_problems};
 pub use document::document_problems;
 pub use event::{Event, EventKind};
 pub use hash::{ContentHash, HashError};
@@ -60,9 +74,13 @@ pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
     BoardSummary, ContentKept, ContentLacking, EventPage, ItemRemoved, ItemWritten, LayoutWritten,
-    SnapshotSaved, SnapshotTaken, Status,
+    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status,
 };
 pub use request::{Call, Request, Size, read_call};
+pub use stand_in::Step;
+pub use state::{
+    State, StateType, StateValue, check_state_change, check_state_len, state_problems,
+};
 
 /// The protocol version. The app compares it on every request and refuses a client that speaks another, with a
 /// hint; the command line compares it with what `status` reports. `status` and `stop` are answered whatever the
@@ -85,14 +103,16 @@ pub const MAX_IMAGE_PIXELS: u64 = 50_000_000;
 pub const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The longest call line the canvas reads: an `item_put`, a `content_put`, a `board_apply` or a `board_patch`
-/// carrying an image at [`MAX_CONTENT_BYTES`] in base64, with a mebibyte to spare for the rest of it. An answer has no
-/// cap of its own: a board's answer describes its items, and a snapshot's PNG keeps to [`MAX_CONTENT_BYTES`].
+/// carrying an image at [`MAX_CONTENT_BYTES`] in base64, with a mebibyte to spare for the rest of it, or a
+/// `state_set` of as long a line. An answer has no cap of its own: a board's answer describes its items, a snapshot's
+/// PNG keeps to [`MAX_CONTENT_BYTES`], and a board's state to [`MAX_STATE_NAMES`] values of [`MAX_STATE_BYTES`] of
+/// text.
 pub const MAX_LINE_BYTES: usize = MAX_CONTENT_BYTES.div_ceil(3) * 4 + 1024 * 1024;
 
-/// The longest line of any call but `item_put`, `content_put`, `board_apply` and `board_patch`, which alone carry
-/// content ([`Request::carries_content`]); the most a `board_apply`'s layout may hold ([`Node::check_text_len`]),
-/// and the layouts of a `board_patch` together ([`check_layouts_len`]). A tighter cap for the rest keeps what reading
-/// a call may cost small.
+/// The longest line of any call but `item_put`, `content_put`, `board_apply`, `board_patch` and `state_set`, which
+/// alone carry content or long values ([`Request::carries_content`]); the most a `board_apply`'s layout may hold
+/// ([`Node::check_text_len`]), and the layouts of a `board_patch` together ([`check_layouts_len`]). A tighter cap for
+/// the rest keeps what reading a call may cost small.
 pub const MAX_SMALL_LINE_BYTES: usize = 1024 * 1024;
 
 /// The most columns a table may have.
@@ -125,6 +145,21 @@ pub const MAX_LAYOUT_DEPTH: usize = 32;
 /// each of them, while a whole board in one call is a `board_apply`. Reading stops where a patch passes it, with
 /// [`Code::TooLarge`].
 pub const MAX_PATCH_CHANGES: usize = 1_000;
+
+/// The most names a board's state holds, each with its value: as many as a board holds items. A document, a patch's
+/// `state` change or a `state_set` of more is refused with [`Code::TooLarge`], and reading stops where one passes it.
+pub const MAX_STATE_NAMES: usize = 1_000;
+
+/// The most bytes of a text in a board's state, as a document's starting value or as a value set: a setting such
+/// as a key or a name, which the canvas writes to disk with the board's other values whenever one of them changes.
+/// Past it, the document or the `state_set` is refused with [`Code::TooLarge`].
+pub const MAX_STATE_TEXT_BYTES: usize = 65_536;
+
+/// The most bytes of text a board's state holds together, the UTF-8 of its text values added up, numbers and true or
+/// false not counted: once for the starting values its document declares, which every revision keeps, and once for
+/// its values now, which every `board_get` of the state and every write of them carry. Past it, the document, the
+/// patch or the `state_set` is refused with [`Code::TooLarge`].
+pub const MAX_STATE_BYTES: usize = 1_048_576;
 
 /// The longest an `events` request waits for something to happen, in seconds: under the two minutes after which an
 /// agent harness typically gives up on a command.

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Bytes, ContentHash, Event, HeldItem, Id, Node};
+use crate::{Bytes, ContentHash, Event, HeldItem, Id, Node, State};
 
 /// What `status` answers. `app` and `protocol` keep their names and meanings in every version, since `status` is
 /// answered whatever the version. The other fields may change in a later version: they read as 0 when a canvas
@@ -103,6 +103,10 @@ pub struct Board {
     pub layout: Option<Node>,
     /// Its items, in the order they were put.
     pub items: Vec<HeldItem>,
+    /// The names of its state that its document declares at this revision, each with its starting value as declared,
+    /// not the value it has now, which `state_get` reads; left out when it declares none.
+    #[serde(default, skip_serializing_if = "State::is_empty")]
+    pub state: State,
 }
 
 /// What `board_remove` answers.
@@ -154,6 +158,24 @@ pub struct LayoutWritten {
     pub board: Id,
     /// The board's revision now.
     pub revision: u64,
+}
+
+/// What `state_get` answers: the values of a board's state now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StateRead {
+    /// The board.
+    pub board: Id,
+    /// The values asked for, or every value the board holds, in the order of their names.
+    pub state: State,
+}
+
+/// What `state_set` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateWritten {
+    /// The board.
+    pub board: Id,
+    /// Whether a value changed: one set to the value it has already changes nothing, and nothing is written.
+    pub changed: bool,
 }
 
 /// What `content_put` answers.
@@ -217,7 +239,7 @@ pub struct EventPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Answer, HeldContent, Part};
+    use crate::{Answer, HeldContent, Part, StateValue};
     use serde_json::json;
 
     fn id(name: &str) -> Id {
@@ -290,6 +312,7 @@ mod tests {
                         size: 5,
                     },
                 }],
+                state: State::from([(id("bpm"), StateValue::Number(90.0))]),
             },
             json!({
                 "board": "plan",
@@ -297,7 +320,8 @@ mod tests {
                 "title": "The plan",
                 "revision": 4,
                 "layout": { "item": "intro" },
-                "items": [{ "id": "intro", "content": { "kind": "text", "hash": "5e1f", "size": 5 } }]
+                "items": [{ "id": "intro", "content": { "kind": "text", "hash": "5e1f", "size": 5 } }],
+                "state": { "bpm": 90 }
             }),
         );
         round_trip(
@@ -335,6 +359,25 @@ mod tests {
                 revision: 7,
             },
             json!({ "board": "plan", "revision": 7 }),
+        );
+        round_trip(
+            &StateRead {
+                board: id("plan"),
+                state: State::from([
+                    (id("bpm"), StateValue::Number(90.0)),
+                    (id("key"), StateValue::Text("Am".into())),
+                    (id("playing"), StateValue::Bool(false)),
+                    (id("swing"), StateValue::Number(0.5)),
+                ]),
+            },
+            json!({ "board": "plan", "state": { "bpm": 90, "key": "Am", "playing": false, "swing": 0.5 } }),
+        );
+        round_trip(
+            &StateWritten {
+                board: id("plan"),
+                changed: true,
+            },
+            json!({ "board": "plan", "changed": true }),
         );
         let hash = ContentHash::of(b"the plan");
         round_trip(
@@ -395,8 +438,14 @@ mod tests {
             revision: 1,
             layout: None,
             items: vec![],
+            state: State::new(),
         };
         assert_eq!(serde_json::to_value(&board).unwrap()["layout"], json!(null));
+        assert_eq!(
+            serde_json::to_value(&board).unwrap().get("state"),
+            None,
+            "a board whose document declares no state leaves it out"
+        );
     }
 
     #[test]

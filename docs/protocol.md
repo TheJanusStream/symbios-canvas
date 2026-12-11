@@ -53,7 +53,7 @@ its own, such as `canvas start`, which `canvas help` describes. Each request's r
 | `code` | The kind of failure, for an agent to match on: one of the codes below. |
 | `message` | What went wrong. |
 | `hint` | What to do next. |
-| `problems` | For `bad_document` alone: each problem found, in the document's order, with `at`, where it is (`title`, `items[2]` for the third item, `layout`), `item`, the id of the item it is in where it has one, and its own `code`, `message` and `hint`. |
+| `problems` | For `bad_document` alone: each problem found, in the document's order, with `at`, where it is (`title`, `items[2]` for the third item, `layout`, `state.bpm` for the starting value of `bpm`, `values.bpm` for the value of `bpm` in a `state_set`), `item`, the id of the item it is in where it has one, and its own `code`, `message` and `hint`. |
 
 | Code | When |
 | --- | --- |
@@ -68,11 +68,12 @@ its own, such as `canvas start`, which `canvas help` describes. Each request's r
 | `no_such_board` | The session has no board of that id. |
 | `no_such_item` | The board has no item of that id. |
 | `no_such_revision` | The board has no revision of that number. |
+| `no_such_state` | The board's document declares no such name in its [state](#state). |
 | `no_such_content` | The canvas's store has no content of that hash, or only a copy the disk spoiled: put it with [content_put](#content_put), which mends a spoiled copy too. |
 | `bad_content` | Content the canvas cannot show: an image that is neither PNG nor JPEG, or that does not decode, a table whose rows and columns disagree, a snapshot size out of range. |
 | `bad_layout` | A layout the board cannot take: an empty row or column, a weight that is not a positive number, weights in one row or column that add up past what a number can hold, an item named twice or not on the board, rows and columns nested past the cap. |
-| `too_large` | Content, a table, a title, a board's items, a layout, a patch's changes or a call line past its cap ([Content and limits](#content-and-limits)). |
-| `bad_document` | A whole board or a patch, as [board_apply](#board_apply) or [board_patch](#board_patch) gives it, or the file of `canvas board apply` or `canvas board patch`, has problems, each listed in the error's `problems`; nothing was changed. |
+| `too_large` | Content, a table, a title, a board's items, a layout, a patch's changes, a board's state or a text value of it, or a call line past its cap ([Content and limits](#content-and-limits)). |
+| `bad_document` | A whole board, a patch or a state's values, as [board_apply](#board_apply), [board_patch](#board_patch) or [state_set](#state_set) gives them, or the file of `canvas board apply`, `canvas board patch` or `canvas state set`, has problems, each listed in the error's `problems`; nothing was changed. |
 | `store_full` | The canvas's store has no room for more content. |
 | `io` | A file could not be read or written. |
 | `internal` | Something went wrong inside the canvas: a bug. |
@@ -96,8 +97,8 @@ The protocol has one number, 1, which every call carries.
   of the other build would misread does. So the command line is often newer than the canvas that runs, as the kit
   grows while the canvas stays up, and a canvas refuses a call that uses what it lacks as a call it cannot read
   (`bad_request`), or a request it does not answer yet (`internal`). A canvas reads a call past the small line cap
-  only for a request it knows to carry content, so a canvas from before `content_put`, `board_apply` or
-  `board_patch` refuses a long one, unread, as too large (`too_large`).
+  only for a request it knows to carry content or long values, so a canvas from before `content_put`, `board_apply`,
+  `board_patch` or `state_set` refuses a long one, unread, as too large (`too_large`).
 - [describe](#describe) says what a canvas has. When the canvas refuses a call so, the command line asks it, and
   answers `older_canvas` in place of the refusal, with the canvas's own words, when the canvas lacks something the
   call uses, which it names. A canvas of an older build that could not read the call may lack what its description
@@ -157,15 +158,18 @@ JSON object of its `columns` and `rows`, which is what the crate's `Content::sto
 | A table's columns | 1,000 | `too_large` |
 | A table's cells, each row counting as one cell more; and the cells of all the tables one `board_apply` or `board_patch` carries in the call | 250,000 | `too_large` |
 | An image, as it unpacks | 16,384 pixels a side, 50,000,000 pixels in all | `too_large` |
-| A title, a caption, an image's words (`alt`), or a board's title | 4,096 bytes | `too_large` |
+| A title, a caption, an image's words (`alt`), a control's words (`label`, `placeholder`, an option's `label`), or a board's title | 4,096 bytes | `too_large` |
 | A board's items, as every revision keeps them all | 1,000 | `too_large` for a new item |
 | A layout's nodes: its rows, columns and items together | 4,096 | `too_large` |
 | A layout's depth: its nodes from the outermost to an item, both counted | 32 | `bad_layout` |
 | A patch's changes | 1,000 | `too_large` |
-| An `item_put`, `content_put`, `board_apply` or `board_patch` line: an image at the cap in base64, and a mebibyte | 23,418,200 bytes | `too_large` |
+| A board's state: the names its document declares | 1,000 | `too_large` |
+| A text value of a board's state | 65,536 bytes | `too_large` |
+| The text of a board's state: its starting values' texts together, and its values' texts together | 1,048,576 bytes | `too_large` |
+| An `item_put`, `content_put`, `board_apply`, `board_patch` or `state_set` line: an image at the cap in base64, and a mebibyte | 23,418,200 bytes | `too_large` |
 | The line of any other call; the layout a `board_apply` carries, and the layouts of a `board_patch` together, as JSON | 1,048,576 bytes | `too_large` |
 | An id | 64 bytes | `bad_id` |
-| A snapshot's side | 16 to 4,096 pixels | `bad_content` |
+| A snapshot's side, and the side of the page a [stand_in](#stand_in) meets | 16 to 4,096 pixels | `bad_content` |
 | A snapshot's PNG | 16 MiB | `too_large` |
 | Everything the canvas's store keeps: each content its boards show or a client put, once | 2 GiB | `store_full` |
 | How long `events` waits | 110 seconds | waits 110 seconds |
@@ -173,9 +177,9 @@ JSON object of its `columns` and `rows`, which is what the crate's `Content::sto
 | The socket's path | 107 bytes | `bad_arguments` for `CANVAS_SOCKET`, `io` for the runtime directory |
 
 The caps hold for calls. An answer has none: a board's answer describes its items rather than carrying them, and a
-snapshot's PNG keeps to its cap. The canvas stops reading a call line, a table or a patch's changes where it passes
-its cap, so none costs more than the cap to refuse; the tables of one `board_apply` or `board_patch` share one cap,
-so that a call of many costs no more than a call of one.
+snapshot's PNG keeps to its cap. The canvas stops reading a call line, a table, a patch's changes or the names of a
+state where it passes its cap, so none costs more than the cap to refuse; the tables of one `board_apply` or
+`board_patch` share one cap, so that a call of many costs no more than a call of one.
 
 ## Items
 
@@ -195,6 +199,24 @@ refused (`bad_request`).
 | `markdown` | `markdown`: rendered. `hash`, optional: in place of `markdown`, a source the store holds. |
 | `image` | `image`: a PNG or JPEG file in base64. `hash`, optional: in place of `image`, a file the store holds. `alt`, optional: words that stand in for the image. |
 | `table` | `columns`: the columns' names. `rows`: one cell per column in each row; a cell is `null`, `true` or `false`, a number, or a string. A whole number within 64 bits stays exact; any other number is read as the nearest 64-bit float. `hash`, optional: in place of `columns` and `rows`, a table the store holds. |
+| `button` | `label`: the words on the button. `value`: the name of a number in the board's state, to which each press adds 1. |
+| `toggle` | `label`, optional: words beside the checkbox. `value`: the name of a `true` or `false` value in the board's state; the checkbox is ticked while it is `true`, and a click flips it. |
+| `choice` | `label`, optional: words above the options. `value`: the name of a number or a string in the board's state, of the options' type. `options`: 1 to 100, each the number or the string it sets, or an object of that `value` and a `label` shown in its place; all numbers or all strings, no two the same. The option equal to the value is selected, none when no option is, and a click on an option sets the value to it. `style`, optional: `buttons`, side by side, the default; or `list`, one per line as radio buttons. |
+| `slider` | `label`, optional: words above the slider. `value`: the name of a number in the board's state. `min`: its left end. `max`: its right end, above `min`. `step`, optional: what a move keeps to, counted from `min`; any value within the range when not given. A value out of the range shows at the nearer end and stays as it is until the person moves the slider, which sets a value within the range. |
+| `number` | `label`, optional: words beside the box. `value`: the name of a number in the board's state, which the person drags left or right to change, or clicks to type into; a number typed counts once Enter is pressed or the box is left. `min`, optional: the least value it sets. `max`, optional: the most. `step`, optional: what the values keep to, counted from `min`, or from 0 without one, and how much a drag of one point changes the value; 1 a point, and any value, when not given. |
+| `field` | `label`, optional: words above the box. `value`: the name of a string in the board's state, which follows the text as the person types. `lines`, optional: 1 to 40, how many lines the box shows, 1 when not given; a box of one line takes no line end. `placeholder`, optional: words shown, greyed, while the text is empty. |
+
+The last six kinds are controls, which the person operates. Each names with `value` a value of the board's
+[state](#state), shows it as it stands, and changes it in the frame the person touches it, without the agent, which
+reads what the person set with [state_get](#state_get). Its `value` must be a name the board's `state` declares, of
+the type the control shows: a number for a button, a slider and a number, `true` or `false` for a toggle, a string
+for a field, and for a choice the type of its options. A `board_apply` checks the document as a whole, its items
+against its `state`. In a `board_patch` each change meets the board as the changes before it left it: a patch may
+declare a name and put a control on it, and a `state` change that declares a name no more, or gives it a starting
+value of another type, while a control shows it, is a problem at that change. An `item_put` meets the board's state
+as it is. A name the state does not declare is `no_such_state`, and one of another type `bad_document`; in a
+document each is a problem at its control's value, such as `items[3].content.value`. A control holds no content: it
+has no `hash`, it travels in the call, and the canvas keeps it as it was put.
 
 `canvas kinds` prints the running canvas's kinds as its answer to [describe](#describe) gives them, or the command
 line's own when no canvas answers: the same fields with their types, each kind's limits, and what each kind shows.
@@ -213,6 +235,12 @@ once, so that a board survives its source changing or going away.
 | `markdown` | `hash`, `size`. |
 | `image` | `hash`, `format` (`png` or `jpeg`), `size`, `width` and `height` in pixels, and `alt` when it has one. |
 | `table` | `hash`, `size`, `columns`, and `rows`: how many rows it has. |
+| `button` | The fields it was put with: `label` and `value`. |
+| `toggle` | The fields it was put with: `value`, and `label` when it has one. |
+| `choice` | The fields it was put with: `value` and `options`, and `label` and `style` when it has them. |
+| `slider` | The fields it was put with: `value`, `min` and `max`, and `label` and `step` when it has them. |
+| `number` | The fields it was put with: `value`, and `label`, `min`, `max` and `step` when it has them. |
+| `field` | The fields it was put with: `value`, and `label`, `lines` and `placeholder` when it has them. |
 
 ## Layouts
 
@@ -233,6 +261,36 @@ or not on the board, and a layout more than 32 nodes deep are refused with `bad_
 nodes with `too_large`.
 Removing an item takes it out of the layout too, with any row or column it leaves empty; a layout left with nothing
 is the default again.
+
+## State
+
+A board holds named values, its state, each a number, `true` or `false`, or a string, written as a plain JSON
+value. The board's document declares each name with its starting value in its `state`, such as
+`{"bpm": 90, "key": "A minor", "loop": false}`, and the name keeps the type of that value. The agent reads the
+values with [state_get](#state_get) and sets them with [state_set](#state_set); the person changes them as well,
+through the board's controls ([Items](#items)), and never the document. A name is an id, a board declares at most
+1,000, and a text value holds at most 65,536 bytes of UTF-8; the texts of a board's starting values hold at most
+1,048,576 bytes together, and so do the texts of its values, past which a document, a patch or a `state_set` is
+refused, and so is an apply or a patch whose values would pass it. A number is never NaN nor infinite: a whole
+number within 2^53 reads back as it was written, and any other number as the nearest 64-bit float. `null` is no
+value.
+
+Values are not revisions. A value set makes no revision and leaves the board's tab unmarked; the canvas keeps the values
+on disk beside the board's revisions before it answers the call that changed them, and they come back when the canvas
+starts again. A change the person makes is no revision either and marks no tab; while the person keeps changing a
+board's values, the canvas writes them at most four times a second, the last change always, and once more when it ends.
+Values that change with a revision are written beside their place first, then the revision, and the values are moved
+into place last: a disk that cannot write either fails the call, which changes nothing. Should only that last move fail,
+the board keeps its revision, and the canvas writes its values again a second later and when it ends. The names and
+their starting values are part of the document: a change to them is a revision, as any other change to the document is.
+[board_apply](#board_apply) gives the whole `state`, and a patch's `state` change declares names, or with `null`
+declares a name no more ([board_patch](#board_patch)). Whatever declares the names, the values follow one rule: a name
+keeps its value while the document declares it with a starting value of the value's type, and starts from its starting
+value when it is new, when its type changes, or when a `board_apply` asks for `reset_state`; a name the document
+declares no more goes, with its value. In a patch, a name that one change declares no more, or declares with a starting
+value of another type, starts from its starting value even when a later change declares it again as it was. So the same
+document applied again leaves every value as it is. `board_new`, `item_put`, `item_remove` and `layout_set` leave the
+values alone, and a board removed takes its values with it.
 
 ## Events
 
@@ -283,15 +341,17 @@ answers first and ends after that frame; `canvas stop` waits until it has ended 
 ### describe
 
 What the canvas has: the requests it answers, the fields of an item, each kind with what it shows, its fields and
-its limits, the fields of a layout's node, and its limits by name, in bytes, pixels, counts and seconds. It needs no
-session. A request the protocol has that a build does not answer yet is left out of `requests`; this page shows a
-canvas that answers them all. A client reads a description of another build leniently: it passes over keys it does
-not know, as later builds add to it, and takes a list that is missing as one that says nothing. The answer, shortened
-here to one field of an item, one kind and one field of a node:
+its limits, the fields of a layout's node, the fields of a `board_apply` (`apply`), the changes of a `board_patch`
+(`changes`), the types a value of a board's [state](#state) may have (`values`), and its limits by name, in bytes,
+pixels, counts and seconds. It needs no session. A request the protocol has that a build does not answer yet is left
+out of `requests`, and so is [stand_in](#stand_in) by a canvas with a window, as only a canvas started for tests
+answers it; this page shows a canvas that answers them all. A client reads a description of another build
+leniently: it passes over keys it does not know, as later builds add to it, and takes a list that is missing as one
+that says nothing. The answer, shortened here to one entry of each list but `requests`:
 
 ```json
 {"protocol": 1, "request": {"command": "describe"}}
-{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "content_put", "content_has", "snapshot", "events"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column` and `item`", "since": "0.1.0"}], "limits": {"answer_secs": 30, "board_items": 1000, "content_bytes": 16777216, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "patch_changes": 1000, "small_line_bytes": 1048576, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "wait_secs": 110}}}
+{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "content_put", "content_has", "snapshot", "events", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column` and `item`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "limits": {"answer_secs": 30, "board_items": 1000, "content_bytes": 16777216, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "patch_changes": 1000, "small_line_bytes": 1048576, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "wait_secs": 110}}}
 ```
 
 ### board_new
@@ -307,18 +367,31 @@ new title is a change, and makes a revision; the title the board has already cha
 ### board_apply
 
 A whole board in one call: makes the board, or makes the session's board of that id what the call says, its
-`title`, its `items` in their order and its `layout`, as one revision. An item the board has that the call leaves out
-is taken off it. Without a `title` the board takes its id as its title; without a `layout` it shows its items in one
-column. Each content comes in the call or is named by its hash ([Items](#items)), and the call is read past the
-small line cap, as [item_put](#item_put) is; the tables it carries hold 250,000 cells together, and its layout
-1,048,576 bytes of JSON ([Content and limits](#content-and-limits)). The board as it is already makes no revision:
-the answer says `changed: false` and the revision as it was. With `"show": true` the board's tab comes to the front
-inside the canvas once the call is done, as [board_show](#board_show) brings it, whether the board changed or not; a
-call refused shows nothing.
+`title`, its `items` in their order, its `layout` and its `state`, the names of its [state](#state) with their
+starting values, as one revision. An item the board has that the call leaves out is taken off it. Without a `title`
+the board takes its id as its title; without a `layout` it shows its items in one column; without a `state` it
+declares no names. Each content comes in the call or is named by its hash ([Items](#items)), and the call is read
+past the small line cap, as [item_put](#item_put) is; the tables it carries hold 250,000 cells together, and its
+layout 1,048,576 bytes of JSON ([Content and limits](#content-and-limits)). The board as it is already makes no
+revision: the answer says `changed: false` and the revision as it was. With `"show": true` the board's tab comes to
+the front inside the canvas once the call is done, as [board_show](#board_show) brings it, whether the board changed
+or not; a call refused shows nothing.
+
+The values of the board's state follow the names the call declares by the rule of [State](#state): a board applied
+again keeps them. With `"reset_state": true` every value starts again from its starting value, whether the board
+changed or not; values that start again are no revision, and alone they leave the answer at `changed: false`. A
+board with its state, and the same board started again:
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "compare", "title": "Before and after", "items": [{"id": "intro", "title": "Two ways to go", "content": {"kind": "markdown", "markdown": "The hair round left **two** choices."}}, {"id": "before", "caption": "0.26.1", "content": {"kind": "image", "hash": "b3c1f6e2a9d04c7e8f1a2b3c4d5e6f70", "alt": "the old hair, side view"}}, {"id": "after", "caption": "0.26.2", "content": {"kind": "image", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788"}}], "layout": {"column": [{"item": "intro"}, {"row": [{"item": "before"}, {"item": "after"}]}]}}}
 {"ok": true, "result": {"board": "compare", "revision": 1, "created": true, "changed": true}}
+```
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "song", "title": "The song", "state": {"bpm": 90, "key": "A minor", "loop": false}}}
+{"ok": true, "result": {"board": "song", "revision": 1, "created": true, "changed": true}}
+{"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "song", "title": "The song", "state": {"bpm": 90, "key": "A minor", "loop": false}, "reset_state": true}}
+{"ok": true, "result": {"board": "song", "revision": 1, "created": false, "changed": false}}
 ```
 
 The canvas checks the whole call before it changes anything. A call with problems changes nothing, not even the
@@ -331,9 +404,10 @@ problems may stay there, as a content a client put does.
 which a content may give `file`, a path read as `canvas item put --file` reads it, in place of its own field, such as
 `{"kind": "image", "file": "before.png"}`. It sends with [content_put](#content_put) only the files the store lacks,
 as [content_has](#content_has) says, and then the board in one call: the same document again sends no file and
-makes no revision. It checks the document as the canvas does, with the crate's `document_problems`, and answers
-`bad_document` before anything goes out, so that the canvas has left to find only what it alone can see: whether
-an image decodes, and what a hash names in its store. `--show` asks for `show`. `--snapshot <path>` sends a
+makes no revision. It checks the document as the canvas does, with the crate's `document_problems` and
+`state_problems`, and answers `bad_document` before anything goes out, so that the canvas has left to find only what
+it alone can see: whether an image decodes, and what a hash names in its store. `--show` asks for `show`, and
+`--reset-state` for `reset_state`. `--snapshot <path>` sends a
 [snapshot](#snapshot) of the board once the board is applied, and adds to the result `snapshot`: what
 `canvas snapshot` prints for it, `{"ok": true, "result": {"path": ...}}`, or `{"ok": false, "error": {...}}` when
 there is no picture, which leaves the board applied. A refused document takes no picture. `canvas help board apply`
@@ -352,14 +426,17 @@ as one revision. Each change is an object of one key, which names it:
 | `{"set": {"item": "<item>", ...}}` | Gives an item on the board new words: `title`, `caption`, and for an image `alt`, each a string, or `null` to take it away. A word left out stays as it is, and the item keeps its content and its place. |
 | `{"layout": <node>}` | Sets the layout as [layout_set](#layout_set) does; `null` goes back to the default, one column. |
 | `{"title": "..."}` | Sets the title on the board's tab. |
+| `{"state": {"<name>": <value>, ...}}` | Declares names of the board's [state](#state), each with its starting value, or with `null` declares a name no more; one the board does not declare, declared no more, is no failure. Each value follows the rule of [State](#state), and the board declares at most 1,000 names after the change, their starting values' texts at most 1,048,576 bytes together. |
 
 Each change meets the board as the changes before it left it, so a `set` or a `layout` may name an item that a `put`
 before it puts. The call is read past the small line cap, as [board_apply](#board_apply) is: its tables hold 250,000
 cells together, its layouts 1,048,576 bytes of JSON together, and it holds at most 1,000 changes
 ([Content and limits](#content-and-limits)). A patch that leaves the board as it was makes no revision: the answer
-says `changed: false` and the revision as it was. `"show": true` brings the board's tab to the front once the patch is
-made, as for [board_apply](#board_apply). A patch changes a board the session has; one it does not have is
-`no_such_board`, and [board_apply](#board_apply) or [board_new](#board_new) makes one. A changed caption:
+says `changed: false` and the revision as it was. Values that start again in a patch that leaves the document as it
+was, such as a name declared no more and then declared again, are no revision either, as with `reset_state`.
+`"show": true` brings the board's tab to the front once the patch is made, as for [board_apply](#board_apply). A
+patch changes a board the session has; one it does not have is `no_such_board`, and [board_apply](#board_apply) or
+[board_new](#board_new) makes one. A changed caption:
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "board_patch", "board": "compare", "changes": [{"set": {"item": "after", "caption": "0.26.3"}}]}}
@@ -406,7 +483,9 @@ With `all`, every board with its session. It needs no session then:
 ### board_get
 
 A board at its latest revision, or at `revision`. The canvas keeps every revision on disk, and an earlier one reads
-back from there as it was; a revision past the latest is `no_such_revision`:
+back from there as it was; a revision past the latest is `no_such_revision`. A board whose document declares a
+[state](#state) gives it in `state`, each name with its starting value; its values now are
+[state_get](#state_get)'s, as they are no revision:
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "board_get", "board": "plan", "revision": 6}}
@@ -486,6 +565,44 @@ as it was.
 {"ok": true, "result": {"board": "plan", "revision": 6}}
 ```
 
+### state_get
+
+The values of the session's board's [state](#state) now: every one, or with `names` those it names, sorted by name.
+A name the board's document does not declare is `no_such_state`, which names every such name asked for. `names`
+holds at most 1,000 names, as many as a board declares; more are `too_large`. A board that declares no state
+answers `{}`.
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "state_get", "board": "song"}}
+{"ok": true, "result": {"board": "song", "state": {"bpm": 120, "key": "A minor", "loop": false}}}
+{"protocol": 1, "session": "s1", "request": {"command": "state_get", "board": "song", "names": ["bpm"]}}
+{"ok": true, "result": {"board": "song", "state": {"bpm": 120}}}
+```
+
+`canvas state get <board> [<name>...]` asks for the names it is given, or with none for every value.
+
+### state_set
+
+Sets values of the session's board's [state](#state), together or not at all. Each name must be one the board's
+document declares, and each value of the type of the name's starting value: values with problems change nothing,
+and the call answers `bad_document` with every problem found, each at its value, `values.bpm` for `bpm`
+([Failures, by example](#failures-by-example)). Values that would leave the texts of the board's values past
+1,048,576 bytes together are refused, `too_large`, at `values`. Values are no revision: the answer says whether a
+value changed, and values set to what they are already change nothing and write nothing. The canvas keeps the values
+on disk before it answers, and leaves the board's tab unmarked. The call is read past the small line cap, as
+[item_put](#item_put) is, so that long text values fit in it.
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "state_set", "board": "song", "values": {"bpm": 120, "key": "A minor"}}}
+{"ok": true, "result": {"board": "song", "changed": true}}
+```
+
+`canvas state set <board> bpm=120 "key=A minor"` reads each `NAME=VALUE` word as the type of its name, which it
+asks the canvas for first with [state_get](#state_get): a number, `true` or `false`, or text, which is the rest of
+the word after its first `=`, as written. A word that does not read as its name's type is refused before the values
+are sent. `--file <path>` or `--stdin` reads the values as JSON in place of words, such as
+`{"bpm": 120, "key": "A minor"}`, and sends each as it is typed there.
+
 ### content_put
 
 Keeps a content in the canvas's store and answers its `hash` and `size`, so that items name it by its hash from then
@@ -556,6 +673,42 @@ canvas's log was cleared, reads as 0, so that no event is missed.
 {"ok": true, "result": {"events": [{"seq": 42, "time": 1765400000, "session": "s1", "board": "plan", "kind": "select", "payload": {"item": "after"}}], "next": 42, "dropped": 0}}
 ```
 
+### stand_in
+
+For tests: input in the person's place, so that a test presses, drags and types through a board's controls as the
+person would. Only a canvas started for tests, with `CANVAS_HEADLESS` set (`1` or `render`), takes it, and lists it
+among the requests its [describe](#describe) answers. A canvas with a window refuses it, as the person's input is the
+person's. No command of the command line sends it: a test sends it with the command line's library.
+
+The canvas draws the session's board's page off screen as the window would show it, at `size` (16 to 4,096 pixels a
+side; 1280x800 when not given), at 1 pixel per point in the dark theme, and feeds it `input`, each step in turn, as
+the person's pointer and keyboard would reach it. What the steps change goes to the board's values as the person's
+changes go: no revision, no mark on the tab. The answer is the board's values after the last step, as
+[state_get](#state_get) gives them. The page keeps what has the keyboard focus from one call to the next, until the
+board goes, so that text typed in one call goes into the field a click in the call before chose.
+
+| Step | What it does |
+| --- | --- |
+| `{"click": "<item>"}` | Presses the primary button at the centre of the item's control and lets it go there; with `"at": [0.25, 0.5]`, at that spot, two fractions of the control's width and height from its top left corner. A click into a field gives it the keyboard focus. |
+| `{"drag": "<item>", "from": [0.5, 0.5], "to": [0.9, 0.5]}` | Presses at the spot `from` of the item's control, moves to `to` with the button held, and lets go there. |
+| `{"type": "<text>"}` | Types the text into what has the keyboard focus. |
+| `{"key": "<name>"}` | Presses the key and lets it go, with `"ctrl": true` or `"shift": true` held down: a key as egui names it, such as `Enter`, `Tab`, `Backspace`, `ArrowLeft` or `A`. |
+
+A call is checked before any step runs: a step that does not read is `bad_request`, as any call that does not read
+is; more than 100 steps are `too_large`; a `size` out of range is `bad_content`; a step that names an item the board
+does not have is `no_such_item`, and one that names an item that is no control, or a key egui does not name,
+`bad_request`. So is a step that aims at a control out of sight on the page, below its bottom, with a `size` that
+reaches it in the hint. A step can still move a later step's control out of sight, as text typed into a field of
+several lines grows the field: the later step then fails the call, `bad_request` as well, after the steps before it
+ran, and what they changed stays; the message names the step, as `input[2]`, and says so.
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "stand_in", "board": "song", "input": [{"click": "play"}, {"click": "tempo", "at": [0.75, 0.5]}, {"click": "notes"}, {"type": "a note"}]}}
+{"ok": true, "result": {"board": "song", "state": {"bpm": 160, "notes": "a note", "plays": 1}}}
+{"protocol": 1, "session": "s1", "request": {"command": "stand_in", "board": "song", "input": [{"click": "play"}]}}
+{"ok": false, "error": {"code": "bad_request", "message": "only a canvas started for tests takes stand-in input, as the person's input is the person's, and this canvas has a window", "hint": "start a canvas for tests, with CANVAS_HEADLESS=1 or CANVAS_HEADLESS=render and a socket of its own in CANVAS_SOCKET, and send it there"}}
+```
+
 ## Failures, by example
 
 A request that needs a session, without one:
@@ -585,6 +738,14 @@ call does not have, both in one answer:
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "compare", "items": [{"id": "intro", "content": {"kind": "markdown", "markdown": "Two ways to go."}}, {"id": "after", "content": {"kind": "image", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788"}}], "layout": {"row": [{"item": "before"}, {"item": "after"}]}}}
 {"ok": false, "error": {"code": "bad_document", "message": "the document has 2 problems, and nothing was changed; the first: items[1]: the canvas's store has no content `0e7d91c4b2f35a6819e2d3c4b5a69788`", "hint": "`problems` lists each, with where it is in the document (`at`), and what to do about it: fix them all, and send the document again", "problems": [{"at": "items[1]", "item": "after", "code": "no_such_content", "message": "the canvas's store has no content `0e7d91c4b2f35a6819e2d3c4b5a69788`", "hint": "put it first: `canvas content put` keeps a content and prints its hash, and `canvas content has` says which hashes the store lacks"}, {"at": "layout", "code": "bad_layout", "message": "the layout names the item `before`, which the document does not have", "hint": "add that item to the document's items, or leave it out of the layout"}]}}
+```
+
+Values with two problems, a value of another type than its name's and a name the board does not declare, both in
+one answer:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "state_set", "board": "song", "values": {"bpm": "fast", "tempo": 120}}}
+{"ok": false, "error": {"code": "bad_document", "message": "the call has 2 problems, and nothing was changed; the first: values.bpm: `bpm` is a number, and this value is text", "hint": "`problems` lists each, with where it is in the call (`at`), and what to do about it: fix them all, and send the call again", "problems": [{"at": "values.bpm", "code": "bad_document", "message": "`bpm` is a number, and this value is text", "hint": "set `bpm` to a number: a name keeps the type of the starting value its document declares, and a document that declares it with another starting value changes its type"}, {"at": "values.tempo", "code": "no_such_state", "message": "board `song` declares no `tempo` in its state", "hint": "declare it in the document's `state`, with its starting value, by `canvas board apply` or a patch's `state` change; `canvas state get song` lists the names the board declares"}]}}
 ```
 
 A patch with two problems, a `set` of an item the board does not have and a layout that names it, both in one
