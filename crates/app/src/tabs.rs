@@ -1,8 +1,12 @@
 //! The tabs: one per board, in the order the boards were made, with the tab in front and the marks the person has
 //! not yet seen.
 
+use std::borrow::Cow;
+
 use bevy::prelude::Resource;
 use symbios_canvas_protocol::Id;
+
+use crate::shown::cut;
 
 /// One board's tab.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +25,12 @@ pub struct Tab {
     called: bool,
 }
 
+/// How many characters of a title a tab shows.
+const TAB_TITLE_CHARS: usize = 40;
+
+/// How many characters of a title the board in front shows as its heading.
+const HEADING_CHARS: usize = 300;
+
 impl Tab {
     /// Whether the tab is marked: an agent changed its board, or asked the person to look at it, since the person
     /// last looked.
@@ -28,13 +38,31 @@ impl Tab {
         self.revision > self.seen || self.called
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the boards of canvas #9 open, close and show tabs"
-        )
-    )]
+    /// The title as the board in front shows it: without space around it, cut after [`HEADING_CHARS`] characters,
+    /// and the board's id when the title is blank, as a title is free text.
+    pub fn heading(&self) -> Cow<'_, str> {
+        let title = self.title.trim();
+        if title.is_empty() {
+            Cow::Borrowed(self.board.as_str())
+        } else {
+            cut(title, HEADING_CHARS)
+        }
+    }
+
+    /// The title as the tab shows it: on one line, cut after [`TAB_TITLE_CHARS`] characters, and the board's id
+    /// when the title is blank.
+    pub fn label(&self) -> String {
+        let line = self
+            .heading()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        match line.char_indices().nth(TAB_TITLE_CHARS) {
+            Some((cut, _)) => format!("{}…", line[..cut].trim_end()),
+            None => line,
+        }
+    }
+
     fn is(&self, session: &Id, board: &Id) -> bool {
         self.session == *session && self.board == *board
     }
@@ -69,13 +97,6 @@ impl Tabs {
     /// Opens a tab for a board, at the end, or brings the board's tab up to date: its title and its revision. A new
     /// tab comes to the front only when there is no other: an agent's board never pushes aside the one the person is
     /// looking at. `board show` brings a tab to the front ([`Tabs::show`]).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the boards of canvas #9 open, close and show tabs"
-        )
-    )]
     pub fn put(&mut self, session: &Id, board: &Id, title: &str, revision: u64) {
         if let Some(index) = self.find(session, board) {
             let tab = &mut self.tabs[index];
@@ -96,15 +117,17 @@ impl Tabs {
         self.front.get_or_insert(self.tabs.len() - 1);
     }
 
+    /// Opens a tab, at the end, for a board the canvas kept from its last run, unmarked: what changed before the
+    /// restart is not news, and every tab marked at once would say nothing.
+    pub fn restore(&mut self, session: &Id, board: &Id, title: &str, revision: u64) {
+        self.put(session, board, title, revision);
+        if let Some(index) = self.find(session, board) {
+            self.tabs[index].seen = revision;
+        }
+    }
+
     /// Closes the board's tab. When it was in front, the tab to its right comes to the front, or else the one to its
     /// left. Whether there was such a tab.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the boards of canvas #9 open, close and show tabs"
-        )
-    )]
     pub fn remove(&mut self, session: &Id, board: &Id) -> bool {
         let Some(index) = self.find(session, board) else {
             return false;
@@ -121,13 +144,6 @@ impl Tabs {
 
     /// Brings the board's tab to the front inside the window and marks it, as `board show` asks. The window itself
     /// is never raised over the person's work. Whether there was such a tab.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the boards of canvas #9 open, close and show tabs"
-        )
-    )]
     pub fn show(&mut self, session: &Id, board: &Id) -> bool {
         let Some(index) = self.find(session, board) else {
             return false;
@@ -153,13 +169,6 @@ impl Tabs {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the boards of canvas #9 open, close and show tabs"
-        )
-    )]
     fn find(&self, session: &Id, board: &Id) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.is(session, board))
     }
@@ -199,6 +208,58 @@ mod tests {
             )
         );
         assert_eq!(tabs.front_tab().unwrap().session, id("s1"));
+    }
+
+    #[test]
+    fn a_restored_tab_comes_unmarked_and_a_change_after_it_marks_it() {
+        let mut tabs = Tabs::default();
+        tabs.restore(&id("s1"), &id("plan"), "The plan", 6);
+        tabs.restore(&id("s2"), &id("plan"), "Road layout", 2);
+
+        assert_eq!(
+            seen(&tabs),
+            (vec![("plan", false), ("plan", false)], Some("plan")),
+            "restored, unmarked"
+        );
+        tabs.put(&id("s2"), &id("plan"), "Road layout", 3);
+
+        assert_eq!(seen(&tabs).0, [("plan", false), ("plan", true)]);
+    }
+
+    #[test]
+    fn a_tab_shows_a_title_on_one_line_cut_when_long_and_the_id_when_blank() {
+        let mut tabs = Tabs::default();
+        let long = "A plan with a title that goes on far longer than a tab can hold";
+        let endless = "word ".repeat(1_000);
+        for (board, title) in [
+            ("plan", "The plan"),
+            ("blank", " \n "),
+            ("lines", "Two\n  lines"),
+            ("long", long),
+            ("endless", &endless),
+        ] {
+            tabs.put(&id("s1"), &id(board), title, 1);
+        }
+        let shown: Vec<(String, String)> = tabs
+            .tabs()
+            .iter()
+            .map(|tab| (tab.label(), tab.heading().into_owned()))
+            .collect();
+        let pair = |label: &str, heading: &str| (label.to_owned(), heading.to_owned());
+
+        assert_eq!(shown[0], pair("The plan", "The plan"));
+        assert_eq!(shown[1], pair("blank", "blank"));
+        assert_eq!(shown[2], pair("Two lines", "Two\n  lines"));
+        assert_eq!(
+            shown[3],
+            pair("A plan with a title that goes on far lon…", long)
+        );
+        assert_eq!(
+            shown[4].1.chars().count(),
+            HEADING_CHARS + 1,
+            "the heading is cut, with its mark"
+        );
+        assert!(shown[4].1.ends_with('…'));
     }
 
     #[test]

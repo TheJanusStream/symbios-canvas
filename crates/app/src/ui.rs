@@ -4,6 +4,8 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContexts, egui};
 
+use crate::boards::{Board, Boards};
+use crate::shown::{Loader, Shown};
 use crate::tabs::{Tab, Tabs};
 
 /// Draws the tabs and the board in front, and takes the person's pick of a tab. The tab in front counts as seen
@@ -14,11 +16,15 @@ use crate::tabs::{Tab, Tabs};
 pub fn draw(
     mut contexts: EguiContexts,
     mut tabs: ResMut<Tabs>,
+    boards: Res<Boards>,
+    mut shown: ResMut<Shown>,
+    loader: Res<Loader>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
+    shown.take_ready(&loader, ctx);
     // Read through the resource first, so that a frame with nothing to clear leaves it unchanged.
     let in_window = windows.single().is_ok_and(|window| window.focused);
     if in_window && tabs.front_tab().is_some_and(Tab::is_marked) {
@@ -47,7 +53,13 @@ pub fn draw(
             });
     }
     egui::CentralPanel::default().show(&mut root, |ui| match tabs.front_tab() {
-        Some(tab) => board(ui, tab),
+        Some(tab) => board(
+            ui,
+            tab,
+            boards.find(&tab.session, &tab.board),
+            &mut shown,
+            &loader,
+        ),
         None => {
             ui.centered_and_justified(|ui| {
                 ui.label("No boards yet. An agent puts one here with the canvas command line.");
@@ -63,7 +75,7 @@ pub fn draw(
 fn tab_button(ui: &mut egui::Ui, tab: &Tab, in_front: bool) -> egui::Response {
     let mut label = egui::text::LayoutJob::default();
     label.append(
-        &tab.title,
+        &tab.label(),
         0.0,
         egui::TextFormat::simple(
             egui::TextStyle::Button.resolve(ui.style()),
@@ -90,9 +102,10 @@ fn tab_button(ui: &mut egui::Ui, tab: &Tab, in_front: bool) -> egui::Response {
     response
 }
 
-/// The board in front: for now its title and where it comes from. Its items arrive with the items of milestone M1.
-fn board(ui: &mut egui::Ui, tab: &Tab) {
-    ui.heading(&tab.title);
+/// The board in front: its title, where it comes from, and its items as its layout places them, in an area that
+/// scrolls.
+fn board(ui: &mut egui::Ui, tab: &Tab, found: Option<&Board>, shown: &mut Shown, loader: &Loader) {
+    ui.heading(tab.heading());
     ui.label(
         egui::RichText::new(format!(
             "{} / {}, revision {}",
@@ -100,4 +113,15 @@ fn board(ui: &mut egui::Ui, tab: &Tab) {
         ))
         .weak(),
     );
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| match found {
+            Some(board) if !board.items.is_empty() => {
+                shown.draw(ui, &board.items, board.layout.as_ref(), loader);
+            }
+            _ => {
+                ui.weak("No items yet. An agent puts them here with `canvas item put`.");
+            }
+        });
 }

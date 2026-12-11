@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The checks of scripts/gate.sh (#3), as it runs them, without what only the owner's machine needs: memguard, the
+  # pinned CPUs and --offline. Cargo.lock is untracked by decision, so the runner resolves the manifest afresh.
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Reads the version rust-toolchain.toml pins, the family's, so that CI compiles with the rustc the local gate
+      # runs. `cache: false`: the rust-cache step below caches, and two cache layers on one key fight each other.
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+          cache: false
+
+      # Building the window needs Wayland's client library, which wayland-sys looks for when it builds, and
+      # libxkbcommon, winit's keyboard companion. No ALSA and no udev: the Bevy features the canvas builds bring
+      # neither (`cargo tree -i alsa-sys` and `cargo tree -i libudev-sys` find nothing), and X11 is loaded when a
+      # window opens, never at build time. The tests run the canvas headless, which draws nothing: no GPU is needed.
+      - name: Install system packages for the window
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # `--no-fail-fast`, so that one failure does not hide the next.
+      - name: tests
+        run: cargo test --workspace --no-fail-fast
+
+      # Each rustdoc run starts from an empty target/doc, as in the gate. The public run sees what the private one
+      # cannot: a public item's link to a private one.
+      - name: rustdoc with private items
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo clean --doc
+          cargo doc --workspace --no-deps --document-private-items
+
+      - name: rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo clean --doc
+          cargo doc --workspace --no-deps
+
+  # Advisories, licences, bans and sources, as deny.toml says. It needs no system packages and shares no build with
+  # the gate, so it runs beside it. The lockfile is generated first, as Cargo.lock is untracked: what is checked is
+  # what the runner would resolve and build.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate lockfile
+        run: cargo generate-lockfile
+
+      - name: cargo deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check

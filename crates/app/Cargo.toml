@@ -12,8 +12,13 @@ publish.workspace = true
 symbios-canvas-protocol.workspace = true
 bevy.workspace = true
 bevy_egui.workspace = true
+image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+# The command line's library, which the end-to-end tests drive as the `canvas` binary does.
+symbios-canvas-cli.workspace = true
 
 [lints]
 workspace = true

@@ -2,12 +2,15 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
 use crate::{
-    Code, Failure, Id, Item, MAX_LINE_BYTES, MAX_SMALL_LINE_BYTES, Node, PROTOCOL_VERSION,
+    Bytes, Change, Code, ContentHash, Failure, Id, Item, ItemSet, MAX_ANSWER_SECS, MAX_LINE_BYTES,
+    MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Node, PROTOCOL_VERSION,
 };
 
 /// One request with what surrounds it: the line a client writes to the socket.
@@ -21,7 +24,8 @@ pub struct Call {
     /// The protocol version the client speaks: the [`PROTOCOL_VERSION`] of its build.
     pub protocol: u32,
     /// The agent session the request comes from. A session reaches only its own boards and their events. Every
-    /// request names one but `status`, `stop` and `board_list` with `all` ([`Request::needs_session`]).
+    /// request names one but `status`, `stop`, `describe`, `board_list` with `all`, `content_put` and `content_has`
+    /// ([`Request::needs_session`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<Id>,
     /// What the client asks.
@@ -63,12 +67,54 @@ pub enum Request {
     Status,
     /// End the canvas; its boards stay on disk. The result is `null`. Read as `status` is, whatever the version.
     Stop,
+    /// What the canvas knows: the requests it answers, the fields of an item and of a layout's node, the kinds of
+    /// item with their fields, and its limits: [`Description`](crate::describe::Description). A client newer than the
+    /// canvas learns from it what the canvas lacks.
+    Describe,
     /// Make a board, or give the session's board of that id a new title: [`BoardCreated`](crate::BoardCreated).
     BoardNew {
         /// The board's id in its session.
         board: Id,
         /// The title on the board's tab.
         title: String,
+    },
+    /// Make the session's board what a document says, in one call: its title, its items in their order, and its
+    /// layout: [`BoardApplied`](crate::BoardApplied). The board is made when the session has none of that id, and
+    /// the items the document does not name are removed, so that the document is the board. A document that
+    /// changes nothing makes no revision, and one with problems changes nothing: it is refused with
+    /// [`Code::BadDocument`], which lists every problem found, each with its place.
+    BoardApply {
+        /// The board.
+        board: Id,
+        /// The title on the board's tab; the board's id when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// The board's items, in their order, each with its content or its content's hash.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        items: Vec<Item>,
+        /// The board's layout; the default, one column, when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layout: Option<Node>,
+        /// Whether the board's tab comes to the front inside the canvas once the call is done, as `board_show`
+        /// brings it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        show: bool,
+    },
+    /// Change the session's board by a list of small changes, in one call: [`BoardPatched`](crate::BoardPatched).
+    /// Each [`Change`] meets the board as the changes before it left it, and they apply together or not at all, as
+    /// one revision. A patch that changes nothing makes no revision, and one with problems changes nothing: it is
+    /// refused with [`Code::BadDocument`], which lists every problem found, each with its place, `changes[2]` for the
+    /// third change. A patch changes a board the session has, and `board_apply` or `board_new` makes one: a board the
+    /// session does not have is [`Code::NoSuchBoard`].
+    BoardPatch {
+        /// The board.
+        board: Id,
+        /// The changes, in the order they apply: at most [`MAX_PATCH_CHANGES`].
+        changes: Vec<Change>,
+        /// Whether the board's tab comes to the front inside the canvas once the patch is made, as `board_show`
+        /// brings it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        show: bool,
     },
     /// The session's boards, or with `all` every board with its session: [`BoardList`](crate::BoardList).
     BoardList {
@@ -112,13 +158,29 @@ pub enum Request {
         item: Id,
     },
     /// Set a board's layout, or with none go back to the default, one column:
-    /// [`LayoutWritten`](crate::LayoutWritten).
+    /// [`LayoutWritten`](crate::LayoutWritten). Every item the layout names must be on the board; the layout the
+    /// board has already changes nothing, and makes no revision.
     LayoutSet {
         /// The board.
         board: Id,
         /// The layout; `null` or absent for the default.
         #[serde(default)]
         layout: Option<Node>,
+    },
+    /// Keep a content in the canvas's store, and answer its hash: [`ContentKept`](crate::ContentKept). An item names
+    /// it by that hash from then on, in place of its bytes ([`Content::Stored`](crate::Content::Stored)). The store is
+    /// the canvas's, not a session's, so it needs no session. A content the store holds already is not written
+    /// again, and a copy of it the disk spoiled is mended.
+    ContentPut {
+        /// The content's bytes, as the store keeps them for its kind: a text's UTF-8, an image's file, a table as
+        /// the JSON object of its columns and rows.
+        bytes: Bytes,
+    },
+    /// Which of `hashes` the canvas's store lacks: [`ContentLacking`](crate::ContentLacking). A copy the disk spoiled
+    /// counts as lacking, so that a client sends it again, which mends it. It needs no session.
+    ContentHas {
+        /// The hashes to look for.
+        hashes: Vec<ContentHash>,
     },
     /// Render a board, or one item of it, off screen to a PNG: [`SnapshotTaken`](crate::SnapshotTaken).
     Snapshot {
@@ -140,19 +202,44 @@ pub enum Request {
         #[serde(default)]
         since: u64,
         /// How long to wait for an event when there is none, in seconds, up to
-        /// [`MAX_WAIT_SECS`](crate::MAX_WAIT_SECS); 0 answers at once.
+        /// [`MAX_WAIT_SECS`]; 0 answers at once.
         #[serde(default)]
         wait_secs: u32,
     },
 }
 
 impl Request {
+    /// Every request's name, as `command` carries it, in the order of the protocol page. A canvas may answer fewer:
+    /// `describe` lists the ones it does.
+    pub const COMMANDS: &[&str] = &[
+        "status",
+        "stop",
+        "describe",
+        "board_new",
+        "board_apply",
+        "board_patch",
+        "board_list",
+        "board_get",
+        "board_remove",
+        "board_show",
+        "item_put",
+        "item_remove",
+        "layout_set",
+        "content_put",
+        "content_has",
+        "snapshot",
+        "events",
+    ];
+
     /// The request's name, as `command` carries it.
     pub fn command(&self) -> &'static str {
         match self {
             Self::Status => "status",
             Self::Stop => "stop",
+            Self::Describe => "describe",
             Self::BoardNew { .. } => "board_new",
+            Self::BoardApply { .. } => "board_apply",
+            Self::BoardPatch { .. } => "board_patch",
             Self::BoardList { .. } => "board_list",
             Self::BoardGet { .. } => "board_get",
             Self::BoardRemove { .. } => "board_remove",
@@ -160,17 +247,44 @@ impl Request {
             Self::ItemPut { .. } => "item_put",
             Self::ItemRemove { .. } => "item_remove",
             Self::LayoutSet { .. } => "layout_set",
+            Self::ContentPut { .. } => "content_put",
+            Self::ContentHas { .. } => "content_has",
             Self::Snapshot { .. } => "snapshot",
             Self::Events { .. } => "events",
         }
     }
 
-    /// Whether the request needs a session: all but `status`, `stop` and `board_list` with `all`.
+    /// Whether the request needs a session: all but `status`, `stop`, `describe`, `board_list` with `all`,
+    /// `content_put` and `content_has`.
     pub fn needs_session(&self) -> bool {
         !matches!(
             self,
-            Self::Status | Self::Stop | Self::BoardList { all: true }
+            Self::Status
+                | Self::Stop
+                | Self::Describe
+                | Self::BoardList { all: true }
+                | Self::ContentPut { .. }
+                | Self::ContentHas { .. }
         )
+    }
+
+    /// Whether the request carries content, and so is read with the cap of [`MAX_LINE_BYTES`] rather than
+    /// [`MAX_SMALL_LINE_BYTES`]: `item_put`, `content_put`, `board_apply` and `board_patch`.
+    pub fn carries_content(command: &str) -> bool {
+        matches!(
+            command,
+            "item_put" | "content_put" | "board_apply" | "board_patch"
+        )
+    }
+
+    /// The longest the canvas takes to answer the request: [`MAX_ANSWER_SECS`], after the wait that an `events`
+    /// request asks for, up to [`MAX_WAIT_SECS`]. Past it the canvas answers with [`Code::Internal`] that it did not.
+    pub fn answer_within(&self) -> Duration {
+        let wait = match self {
+            Self::Events { wait_secs, .. } => (*wait_secs).min(MAX_WAIT_SECS),
+            _ => 0,
+        };
+        Duration::from_secs(u64::from(MAX_ANSWER_SECS) + u64::from(wait))
     }
 }
 
@@ -252,9 +366,10 @@ fn bad_size(text: &str) -> Failure {
 /// - Any other call in another protocol version is refused with [`Code::ProtocolMismatch`] before the rest of it is
 ///   read, since its shape may be one this build does not know.
 /// - A line past [`MAX_LINE_BYTES`] is refused with [`Code::TooLarge`], and so is one past
-///   [`MAX_SMALL_LINE_BYTES`] unless it is an `item_put`, the one call that carries content. An `item_put` is read
-///   straight into place, without the intermediate copy of the whole line that reading a [`Request`] makes, and a
-///   table in it past its caps is refused with [`Code::TooLarge`] where reading passes them.
+///   [`MAX_SMALL_LINE_BYTES`] unless it is an `item_put`, a `content_put`, a `board_apply` or a `board_patch`, the
+///   calls that carry content ([`Request::carries_content`]). Each of those is read straight into place, without the
+///   intermediate copy of the whole line that reading a [`Request`] makes, and a table in an item past its caps, or a
+///   patch past [`MAX_PATCH_CHANGES`], is refused with [`Code::TooLarge`] where reading passes them.
 /// - A line that does not read is refused with [`Code::BadRequest`].
 pub fn read_call(line: &str) -> Result<Call, Failure> {
     if line.len() > MAX_LINE_BYTES {
@@ -264,7 +379,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                 "the request holds {} bytes, past the cap of {MAX_LINE_BYTES}",
                 line.len()
             ),
-            "send less at once: an item's content is at most 16 MiB",
+            "send less at once: a content is at most 16 MiB",
         ));
     }
     // An array would read as the fields in order, which no client means.
@@ -296,18 +411,96 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
     if protocol != PROTOCOL_VERSION {
         return Err(Failure::protocol_mismatch(PROTOCOL_VERSION, protocol));
     }
-    if command.as_deref() == Some("item_put") {
-        let call: ItemPutCall = serde_json::from_str(line).map_err(|error| {
-            crate::item::table_cap_failure(&error).unwrap_or_else(|| bad_request(error.to_string()))
-        })?;
-        return Ok(Call {
-            protocol,
-            session: call.session,
-            request: Request::ItemPut {
-                board: call.request.board,
-                item: call.request.item,
-            },
-        });
+    match command.as_deref() {
+        Some("item_put") => {
+            let call: ItemPutCall = serde_json::from_str(line).map_err(|error| {
+                crate::item::table_cap_failure(&error)
+                    .unwrap_or_else(|| bad_request(error.to_string()))
+            })?;
+            return Ok(Call {
+                protocol,
+                session: call.session,
+                request: Request::ItemPut {
+                    board: call.request.board,
+                    item: call.request.item,
+                },
+            });
+        }
+        Some("content_put") => {
+            let call: ContentPutCall =
+                serde_json::from_str(line).map_err(|error| bad_request(error.to_string()))?;
+            return Ok(Call {
+                protocol,
+                session: call.session,
+                request: Request::ContentPut {
+                    bytes: call.request.bytes,
+                },
+            });
+        }
+        Some("board_apply") => {
+            // Its tables share one budget, so that many hold no more than one may.
+            let tables = crate::SharedCells::begin();
+            let call: BoardApplyCall<'_> = serde_json::from_str(line).map_err(|error| {
+                crate::item::table_cap_failure(&error)
+                    .unwrap_or_else(|| bad_request(error.to_string()))
+            })?;
+            drop(tables);
+            let BoardApplyRequest {
+                board,
+                title,
+                items,
+                layout,
+                show,
+                ..
+            } = call.request;
+            // The layout is read from its text once that is known to be no longer than a layout may be.
+            let layout = match layout {
+                None => None,
+                Some(text) => {
+                    Node::check_text_len(text.get().len())?;
+                    serde_json::from_str(text.get()).map_err(|error| {
+                        bad_request(format!("the layout does not read: {error}"))
+                    })?
+                }
+            };
+            return Ok(Call {
+                protocol,
+                session: call.session,
+                request: Request::BoardApply {
+                    board,
+                    title,
+                    items,
+                    layout,
+                    show,
+                },
+            });
+        }
+        Some("board_patch") => {
+            // Its tables share one budget, as a `board_apply`'s do.
+            let tables = crate::SharedCells::begin();
+            let call: BoardPatchCall<'_> = serde_json::from_str(line).map_err(|error| {
+                crate::item::table_cap_failure(&error)
+                    .or_else(|| crate::patch::changes_cap_failure(&error))
+                    .unwrap_or_else(|| bad_request(error.to_string()))
+            })?;
+            drop(tables);
+            let BoardPatchRequest {
+                board,
+                changes,
+                show,
+                ..
+            } = call.request;
+            return Ok(Call {
+                protocol,
+                session: call.session,
+                request: Request::BoardPatch {
+                    board,
+                    changes: read_changes(changes)?,
+                    show,
+                },
+            });
+        }
+        _ => {}
     }
     if line.len() > MAX_SMALL_LINE_BYTES {
         return Err(Failure::new(
@@ -317,7 +510,8 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                  content",
                 line.len()
             ),
-            "send less at once: only item_put carries content, and any other request is short",
+            "send less at once: only item_put, content_put, board_apply and board_patch carry content, and any other \
+             request is short",
         ));
     }
     serde_json::from_str(line).map_err(|error| bad_request(error.to_string()))
@@ -338,7 +532,8 @@ fn bad_request(message: String) -> Failure {
     Failure::new(
         Code::BadRequest,
         format!("the canvas could not read the request: {message}"),
-        "write requests as docs/protocol.md shows them, or use the canvas command, which writes them for you",
+        "write requests as docs/protocol.md shows them, or use the canvas command, which writes them for you; \
+         `canvas kinds` lists the fields of each kind of item",
     )
 }
 
@@ -476,6 +671,156 @@ struct ItemPutRequest {
     item: Item,
 }
 
+/// A `content_put` call, read on a path of its own for the same reason as an [`ItemPutCall`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContentPutCall {
+    #[serde(rename = "protocol")]
+    _protocol: IgnoredAny,
+    #[serde(default)]
+    session: Option<Id>,
+    request: ContentPutRequest,
+}
+
+/// The request of a [`ContentPutCall`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContentPutRequest {
+    #[serde(rename = "command")]
+    _command: IgnoredAny,
+    bytes: Bytes,
+}
+
+/// A `board_apply` call, read on a path of its own for the same reason as an [`ItemPutCall`]: its items may carry
+/// their contents.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardApplyCall<'a> {
+    #[serde(rename = "protocol")]
+    _protocol: IgnoredAny,
+    #[serde(default)]
+    session: Option<Id>,
+    #[serde(borrow)]
+    request: BoardApplyRequest<'a>,
+}
+
+/// The request of a [`BoardApplyCall`], with the defaults of [`Request::BoardApply`]. Its layout is kept as its
+/// text, which is read once its length is known to be one a layout may have: the line is far longer than a layout
+/// may be, and a layout's nodes cost more than its text.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardApplyRequest<'a> {
+    #[serde(rename = "command")]
+    _command: IgnoredAny,
+    board: Id,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    items: Vec<Item>,
+    #[serde(default, borrow)]
+    layout: Option<&'a RawValue>,
+    #[serde(default)]
+    show: bool,
+}
+
+/// A `board_patch` call, read on a path of its own for the same reason as an [`ItemPutCall`]: its puts may carry
+/// their contents.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardPatchCall<'a> {
+    #[serde(rename = "protocol")]
+    _protocol: IgnoredAny,
+    #[serde(default)]
+    session: Option<Id>,
+    #[serde(borrow)]
+    request: BoardPatchRequest<'a>,
+}
+
+/// The request of a [`BoardPatchCall`]: its changes, read with their count capped.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardPatchRequest<'a> {
+    #[serde(rename = "command")]
+    _command: IgnoredAny,
+    board: Id,
+    #[serde(borrow, deserialize_with = "capped_changes")]
+    changes: Vec<ChangeWire<'a>>,
+    #[serde(default)]
+    show: bool,
+}
+
+/// A [`Change`] as a call carries it, its layout kept as its text, as a `board_apply`'s is: each is read once the
+/// layouts of the call are known to hold together no more than one layout may ([`crate::check_layouts_len`]).
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChangeWire<'a> {
+    Put(Item),
+    Remove(Id),
+    Set(ItemSet),
+    Layout(#[serde(borrow)] &'a RawValue),
+    Title(String),
+}
+
+/// A patch's changes, read with their count capped at [`MAX_PATCH_CHANGES`]: reading stops at the first past it.
+fn capped_changes<'de: 'a, 'a, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ChangeWire<'a>>, D::Error> {
+    struct Changes<'a>(std::marker::PhantomData<ChangeWire<'a>>);
+
+    impl<'de: 'a, 'a> Visitor<'de> for Changes<'a> {
+        type Value = Vec<ChangeWire<'a>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of changes")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut changes = Vec::new();
+            while let Some(change) = seq.next_element()? {
+                if changes.len() == MAX_PATCH_CHANGES {
+                    return Err(de::Error::custom(crate::patch::too_many_changes().message));
+                }
+                changes.push(change);
+            }
+            Ok(changes)
+        }
+    }
+
+    deserializer.deserialize_seq(Changes(std::marker::PhantomData))
+}
+
+/// A patch's changes as a call carries them, each layout read from its text once their texts together are known to
+/// be no longer than a patch's layouts may be.
+fn read_changes(changes: Vec<ChangeWire<'_>>) -> Result<Vec<Change>, Failure> {
+    let layouts = changes
+        .iter()
+        .map(|change| match change {
+            ChangeWire::Layout(text) => text.get().len(),
+            _ => 0,
+        })
+        .sum();
+    crate::check_layouts_len(layouts)?;
+    changes
+        .into_iter()
+        .enumerate()
+        .map(|(index, change)| {
+            Ok(match change {
+                ChangeWire::Put(item) => Change::Put(item),
+                ChangeWire::Remove(id) => Change::Remove(id),
+                ChangeWire::Set(set) => Change::Set(set),
+                ChangeWire::Layout(text) => {
+                    Change::Layout(serde_json::from_str(text.get()).map_err(|error| {
+                        bad_request(format!(
+                            "the layout of changes[{index}] does not read: {error}"
+                        ))
+                    })?)
+                }
+                ChangeWire::Title(title) => Change::Title(title),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,15 +845,74 @@ mod tests {
     }
 
     #[test]
+    fn the_canvas_answers_within_its_limit_after_the_wait_an_events_request_asks_for() {
+        let secs = |secs: u32| Duration::from_secs(u64::from(secs));
+        let events = |wait_secs| Request::Events {
+            since: 0,
+            wait_secs,
+        };
+        assert_eq!(Request::Status.answer_within(), secs(MAX_ANSWER_SECS));
+        assert_eq!(events(0).answer_within(), secs(MAX_ANSWER_SECS));
+        assert_eq!(
+            events(100).answer_within(),
+            secs(MAX_ANSWER_SECS) + secs(100)
+        );
+        assert_eq!(
+            events(u32::MAX).answer_within(),
+            secs(MAX_ANSWER_SECS) + secs(MAX_WAIT_SECS)
+        );
+    }
+
+    #[test]
     fn every_request_is_one_tagged_object_and_reads_back_the_same() {
         round_trip(Request::Status, json!({ "command": "status" }));
         round_trip(Request::Stop, json!({ "command": "stop" }));
+        round_trip(Request::Describe, json!({ "command": "describe" }));
         round_trip(
             Request::BoardNew {
                 board: id("plan"),
                 title: "The plan".into(),
             },
             json!({ "command": "board_new", "board": "plan", "title": "The plan" }),
+        );
+        round_trip(
+            Request::BoardApply {
+                board: id("plan"),
+                title: None,
+                items: vec![],
+                layout: None,
+                show: false,
+            },
+            json!({ "command": "board_apply", "board": "plan" }),
+        );
+        round_trip(
+            Request::BoardApply {
+                board: id("plan"),
+                title: Some("The plan".into()),
+                items: vec![Item {
+                    id: id("figure"),
+                    title: None,
+                    caption: Some("0.26.1".into()),
+                    content: Content::Stored {
+                        kind: crate::Kind::Image,
+                        hash: crate::ContentHash::of(b"a figure"),
+                        alt: None,
+                    },
+                }],
+                layout: Some(Node::new(crate::Part::Item(id("figure")))),
+                show: false,
+            },
+            json!({
+                "command": "board_apply",
+                "board": "plan",
+                "title": "The plan",
+                "items": [{
+                    "id": "figure",
+                    "caption": "0.26.1",
+                    "content": { "kind": "image", "hash": crate::ContentHash::of(b"a figure") }
+                }],
+                "layout": { "item": "figure" }
+            }),
         );
         round_trip(
             Request::BoardList { all: false },
@@ -566,6 +970,18 @@ mod tests {
             json!({ "command": "layout_set", "board": "plan", "layout": null }),
         );
         round_trip(
+            Request::ContentPut {
+                bytes: Bytes(b"the plan".to_vec()),
+            },
+            json!({ "command": "content_put", "bytes": "dGhlIHBsYW4=" }),
+        );
+        round_trip(
+            Request::ContentHas {
+                hashes: vec![crate::ContentHash::of(b"the plan")],
+            },
+            json!({ "command": "content_has", "hashes": [crate::ContentHash::of(b"the plan")] }),
+        );
+        round_trip(
             Request::Snapshot {
                 board: id("plan"),
                 item: Some(id("intro")),
@@ -588,6 +1004,50 @@ mod tests {
             },
             json!({ "command": "events", "since": 41, "wait_secs": 100 }),
         );
+        round_trip(
+            Request::BoardPatch {
+                board: id("plan"),
+                changes: vec![
+                    Change::Remove(id("times")),
+                    Change::Set(ItemSet {
+                        item: id("after"),
+                        title: None,
+                        caption: Some(Some("0.26.3".into())),
+                        alt: Some(None),
+                    }),
+                    Change::Layout(None),
+                    Change::Title("The plan".into()),
+                ],
+                show: false,
+            },
+            json!({
+                "command": "board_patch",
+                "board": "plan",
+                "changes": [
+                    { "remove": "times" },
+                    { "set": { "item": "after", "caption": "0.26.3", "alt": null } },
+                    { "layout": null },
+                    { "title": "The plan" }
+                ]
+            }),
+        );
+    }
+
+    #[test]
+    fn the_commands_listed_are_every_request_the_crate_reads_in_its_order() {
+        // serde names every request it reads when it meets a command it does not: a request added to the crate is
+        // on that list, which no one keeps by hand.
+        let error = serde_json::from_value::<Request>(json!({ "command": "undescribed" }))
+            .unwrap_err()
+            .to_string();
+        let (_, listed) = error
+            .split_once("expected one of ")
+            .unwrap_or_else(|| panic!("{error}"));
+        let listed: Vec<&str> = listed
+            .split(", ")
+            .map(|name| name.trim().trim_matches('`'))
+            .collect();
+        assert_eq!(listed, Request::COMMANDS);
     }
 
     #[test]
@@ -842,6 +1302,56 @@ mod tests {
     }
 
     #[test]
+    fn a_content_put_carries_content_past_the_small_cap_and_is_read_on_its_own_path() {
+        let bytes = vec![0x5a; 2 * MAX_SMALL_LINE_BYTES];
+        let call = Call::new(
+            None,
+            Request::ContentPut {
+                bytes: Bytes(bytes),
+            },
+        );
+        let line = serde_json::to_string(&call).unwrap();
+        assert!(line.len() > MAX_SMALL_LINE_BYTES);
+        assert_eq!(read_call(&line).unwrap(), call);
+        // The command may come last, and a field the request lacks is refused as on the common path.
+        let last = r#"{"request": {"bytes": "eA==", "command": "content_put"}, "protocol": 1}"#;
+        assert_eq!(
+            read_call(last).unwrap().request,
+            Request::ContentPut {
+                bytes: Bytes(b"x".to_vec())
+            }
+        );
+        for (line, reason) in [
+            (
+                r#"{"protocol": 1, "request": {"command": "content_put", "bytes": "eA==", "kind": "text"}}"#,
+                "kind",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "content_put"}}"#,
+                "bytes",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "content_put", "bytes": "not base64!"}}"#,
+                "base64",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "content_has", "hashes": ["5e1f"]}}"#,
+                "32 lowercase",
+            ),
+        ] {
+            let failure = read_call(line).unwrap_err();
+            assert_eq!(failure.code, Code::BadRequest, "{line}");
+            assert!(
+                failure.message.contains(reason),
+                "{line}: {}",
+                failure.message
+            );
+        }
+        assert!(Request::carries_content("content_put") && Request::carries_content("item_put"));
+        assert!(!Request::carries_content("content_has"));
+    }
+
+    #[test]
     fn an_image_at_the_content_cap_fits_in_a_line() {
         let item = Item {
             id: id("big"),
@@ -869,12 +1379,277 @@ mod tests {
     }
 
     #[test]
-    fn every_request_but_three_needs_a_session() {
+    fn a_board_apply_carries_content_past_the_small_cap_and_is_read_on_its_own_path() {
+        let text = "x".repeat(2 * MAX_SMALL_LINE_BYTES);
+        let call = Call::new(
+            Some(id("s1")),
+            Request::BoardApply {
+                board: id("plan"),
+                title: Some("The plan".into()),
+                items: vec![Item {
+                    id: id("long"),
+                    title: None,
+                    caption: None,
+                    content: Content::Text { text },
+                }],
+                layout: None,
+                show: false,
+            },
+        );
+        let line = serde_json::to_string(&call).unwrap();
+        assert!(line.len() > MAX_SMALL_LINE_BYTES);
+        assert_eq!(read_call(&line).unwrap(), call);
+        // The command may come last, every field but the board may be left out, and `null` is the default layout.
+        let last = r#"{"request": {"layout": null, "board": "plan", "command": "board_apply"}, "session": "s1", "protocol": 1}"#;
+        assert_eq!(
+            read_call(last).unwrap().request,
+            Request::BoardApply {
+                board: id("plan"),
+                title: None,
+                items: vec![],
+                layout: None,
+                show: false,
+            }
+        );
+        for (line, reason) in [
+            (
+                r#"{"protocol": 1, "request": {"command": "board_apply", "board": "plan", "colour": 1}}"#,
+                "colour",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "board_apply"}}"#,
+                "board",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "board_apply", "board": "plan", "items": [{"id": "a", "content": {"kind": "text", "markdown": "Hi"}}]}}"#,
+                "markdown",
+            ),
+        ] {
+            let failure = read_call(line).unwrap_err();
+            assert_eq!(failure.code, Code::BadRequest, "{line}");
+            assert!(
+                failure.message.contains(reason),
+                "{line}: {}",
+                failure.message
+            );
+        }
+        let rows = vec!["[0]"; crate::MAX_TABLE_CELLS].join(",");
+        let table = format!(
+            r#"{{"protocol": 1, "session": "s1", "request": {{"command": "board_apply", "board": "plan", "items": [{{"id": "t", "content": {{"kind": "table", "columns": ["n"], "rows": [{rows}]}}}}]}}}}"#
+        );
+        assert_eq!(read_call(&table).unwrap_err().code, Code::TooLarge);
+    }
+
+    #[test]
+    fn the_tables_of_a_board_apply_share_one_budget_and_its_layout_is_read_within_a_layouts_cap() {
+        let table = |id: &str, rows: usize| {
+            format!(
+                r#"{{"id": "{id}", "content": {{"kind": "table", "columns": ["n"], "rows": [{}]}}}}"#,
+                vec!["[0]"; rows].join(",")
+            )
+        };
+        let apply = |items: &[String], layout: &str| {
+            format!(
+                r#"{{"protocol": 1, "session": "s1", "request": {{"command": "board_apply", "board": "plan", "items": [{}], "layout": {layout}}}}}"#,
+                items.join(",")
+            )
+        };
+        // A row of one cell counts two against the cap, so two tables of a quarter of the cap's rows fill it.
+        let quarter = crate::MAX_TABLE_CELLS / 4;
+
+        let fits = read_call(&apply(&[table("a", quarter), table("b", quarter)], "null"));
+        let past = read_call(&apply(
+            &[table("a", quarter), table("b", quarter), table("c", 1)],
+            "null",
+        ))
+        .unwrap_err();
+        // A call read after it has the whole budget again, as an `item_put` of a table at its cap shows.
+        let alone = read_call(&format!(
+            r#"{{"protocol": 1, "session": "s1", "request": {{"command": "item_put", "board": "plan", "item": {}}}}}"#,
+            table("a", quarter * 2)
+        ));
+        let spaced = read_call(&apply(
+            &[],
+            &format!(r#"{{"item":{}"a"}}"#, " ".repeat(MAX_SMALL_LINE_BYTES)),
+        ))
+        .unwrap_err();
+        let unread = read_call(&apply(&[], r#"{"rows": []}"#)).unwrap_err();
+        let laid = read_call(&apply(&[], r#"{"row": [{"item": "a"}]}"#)).unwrap();
+
+        assert!(fits.is_ok(), "{fits:?}");
+        assert_eq!(past.code, Code::TooLarge);
+        assert!(
+            past.message
+                .starts_with("the tables one call carries hold at most"),
+            "{}",
+            past.message
+        );
+        assert!(alone.is_ok(), "{alone:?}");
+        assert_eq!(spaced.code, Code::TooLarge);
+        assert!(
+            spaced.message.starts_with("the layout's JSON holds"),
+            "{}",
+            spaced.message
+        );
+        assert_eq!(unread.code, Code::BadRequest);
+        assert!(unread.message.contains("rows"), "{}", unread.message);
+        let Request::BoardApply { layout, .. } = laid.request else {
+            panic!("{laid:?}")
+        };
+        assert_eq!(
+            layout,
+            Some(Node::new(crate::Part::Row(vec![Node::new(
+                crate::Part::Item(id("a"))
+            )])))
+        );
+    }
+
+    #[test]
+    fn a_board_patch_carries_content_past_the_small_cap_and_is_read_on_its_own_path() {
+        let text = "x".repeat(2 * MAX_SMALL_LINE_BYTES);
+        let call = Call::new(
+            Some(id("s1")),
+            Request::BoardPatch {
+                board: id("plan"),
+                changes: vec![
+                    Change::Put(Item {
+                        id: id("long"),
+                        title: None,
+                        caption: None,
+                        content: Content::Text { text },
+                    }),
+                    Change::Layout(Some(Node::new(crate::Part::Row(vec![Node::new(
+                        crate::Part::Item(id("long")),
+                    )])))),
+                ],
+                show: false,
+            },
+        );
+        let line = serde_json::to_string(&call).unwrap();
+        assert!(line.len() > MAX_SMALL_LINE_BYTES);
+        assert_eq!(read_call(&line).unwrap(), call);
+        // The command may come last, and a patch of no changes reads.
+        let last = r#"{"request": {"changes": [], "board": "plan", "command": "board_patch"}, "session": "s1", "protocol": 1}"#;
+        assert_eq!(
+            read_call(last).unwrap().request,
+            Request::BoardPatch {
+                board: id("plan"),
+                changes: vec![],
+                show: false,
+            }
+        );
+        let patch = |changes: &str| {
+            format!(
+                r#"{{"protocol": 1, "session": "s1", "request": {{"command": "board_patch", "board": "plan", "changes": [{changes}]}}}}"#
+            )
+        };
+        for (changes, reason) in [
+            (r#"{"move": "a"}"#, "move"),
+            (r#"{"remove": "a", "title": "b"}"#, "could not read"),
+            (r#"{"set": {"item": "a", "colour": "b"}}"#, "colour"),
+            (r#"{"layout": {"rows": []}}"#, "the layout of changes[0]"),
+            (
+                r#"{"remove": "a"}, {"put": {"id": "a", "content": {"kind": "text", "markdown": "Hi"}}}"#,
+                "markdown",
+            ),
+        ] {
+            let failure = read_call(&patch(changes)).unwrap_err();
+            assert_eq!(failure.code, Code::BadRequest, "{changes}");
+            assert!(
+                failure.message.contains(reason),
+                "{changes}: {}",
+                failure.message
+            );
+        }
+        let without = r#"{"protocol": 1, "session": "s1", "request": {"command": "board_patch", "board": "plan"}}"#;
+        assert!(read_call(without).unwrap_err().message.contains("changes"));
+    }
+
+    #[test]
+    fn a_board_patch_stops_past_its_changes_and_its_tables_and_layouts_share_their_caps() {
+        let patch = |changes: &[String]| {
+            format!(
+                r#"{{"protocol": 1, "session": "s1", "request": {{"command": "board_patch", "board": "plan", "changes": [{}]}}}}"#,
+                changes.join(",")
+            )
+        };
+        let removes = |count: usize| vec![r#"{"remove": "a"}"#.to_owned(); count];
+        let table = |id: &str, rows: usize| {
+            format!(
+                r#"{{"put": {{"id": "{id}", "content": {{"kind": "table", "columns": ["n"], "rows": [{}]}}}}}}"#,
+                vec!["[0]"; rows].join(",")
+            )
+        };
+        let layout =
+            |spaces: usize| format!(r#"{{"layout": {{"item":{}"a"}}}}"#, " ".repeat(spaces));
+        let quarter = crate::MAX_TABLE_CELLS / 4;
+        // `{"item":"a"}` is 12 bytes.
+        let half = (MAX_SMALL_LINE_BYTES - 2 * 12) / 2;
+
+        let most = read_call(&patch(&removes(MAX_PATCH_CHANGES)));
+        let past = read_call(&patch(&removes(MAX_PATCH_CHANGES + 1))).unwrap_err();
+        let tables = read_call(&patch(&[table("a", quarter), table("b", quarter)]));
+        let past_tables = read_call(&patch(&[
+            table("a", quarter),
+            table("b", quarter),
+            table("c", 1),
+        ]))
+        .unwrap_err();
+        let layouts = read_call(&patch(&[layout(half), layout(half)]));
+        let past_layouts = read_call(&patch(&[layout(half), layout(half + 1)])).unwrap_err();
+
+        assert!(most.is_ok(), "{most:?}");
+        assert_eq!(past.code, Code::TooLarge);
+        assert!(
+            past.message.starts_with(&format!(
+                "a patch carries at most {MAX_PATCH_CHANGES} changes"
+            )),
+            "{}",
+            past.message
+        );
+        assert!(tables.is_ok(), "{tables:?}");
+        assert_eq!(past_tables.code, Code::TooLarge);
+        assert!(
+            past_tables
+                .message
+                .starts_with("the tables one call carries hold at most")
+        );
+        assert!(layouts.is_ok(), "{layouts:?}");
+        assert_eq!(past_layouts.code, Code::TooLarge);
+        assert!(
+            past_layouts
+                .message
+                .starts_with("the layouts of the patch hold"),
+            "{}",
+            past_layouts.message
+        );
+    }
+
+    #[test]
+    fn every_request_but_six_needs_a_session() {
         assert!(!Request::Status.needs_session());
         assert!(!Request::Stop.needs_session());
+        assert!(!Request::Describe.needs_session());
         assert!(!Request::BoardList { all: true }.needs_session());
+        assert!(
+            !Request::ContentPut {
+                bytes: Bytes::default()
+            }
+            .needs_session()
+        );
+        assert!(!Request::ContentHas { hashes: vec![] }.needs_session());
         assert!(Request::BoardList { all: false }.needs_session());
         assert!(Request::BoardShow { board: id("b") }.needs_session());
+        assert!(
+            Request::BoardApply {
+                board: id("b"),
+                title: None,
+                items: vec![],
+                layout: None,
+                show: false,
+            }
+            .needs_session()
+        );
         let call = Call::new(None, Request::BoardShow { board: id("b") });
         let failure = call.require_session().unwrap_err();
         assert_eq!(failure.code, Code::SessionRequired);
@@ -921,6 +1696,36 @@ mod tests {
             },
         ] {
             assert_eq!(out_of_range.check().unwrap_err().code, Code::BadContent);
+        }
+    }
+
+    #[test]
+    fn an_apply_or_a_patch_asks_for_its_board_to_be_shown_only_when_it_says_so() {
+        round_trip(
+            Request::BoardApply {
+                board: id("plan"),
+                title: None,
+                items: vec![],
+                layout: None,
+                show: true,
+            },
+            json!({ "command": "board_apply", "board": "plan", "show": true }),
+        );
+        round_trip(
+            Request::BoardPatch {
+                board: id("plan"),
+                changes: vec![Change::Title("Plan B".into())],
+                show: true,
+            },
+            json!({ "command": "board_patch", "board": "plan", "changes": [{ "title": "Plan B" }], "show": true }),
+        );
+        for command in [r#""board_apply""#, r#""board_patch", "changes": []"#] {
+            let line = format!(
+                r#"{{"protocol": 1, "session": "s1", "request": {{"command": {command}, "board": "plan", "show": "yes"}}}}"#
+            );
+            let failure = read_call(&line).unwrap_err();
+            assert_eq!(failure.code, Code::BadRequest, "{command}");
+            assert!(failure.message.contains("boolean"), "{}", failure.message);
         }
     }
 }

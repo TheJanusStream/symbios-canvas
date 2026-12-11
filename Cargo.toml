@@ -15,10 +15,19 @@ publish = false
 
 [workspace.dependencies]
 symbios-canvas-protocol = { path = "crates/protocol" }
+symbios-canvas-cli = { path = "crates/cli" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1"
+# `raw_value`: `canvas board apply` reads each item of a document on its own, from its text, so that a problem in one
+# leaves the rest to be checked and a large table is not first copied into a tree (crates/cli, `document`); and the
+# canvas reads a `board_apply`'s layout from its text once its length is known (crates/protocol, `read_call`).
+serde_json = { version = "1", features = ["raw_value"] }
 # Bytes inside a message, such as an image's file (crates/protocol, `Bytes`).
 base64 = "0.23"
+# The hash that names a content in the canvas's store (crates/protocol, `ContentHash`), which the app and the command
+# line compute alike; already in the tree through bevy_asset.
+blake3 = "1.8"
+# Reading the images items show, PNG and JPEG; the version bevy_image builds with.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 # The versions symbios-overlands builds with, so the family's plugins can join later (milestone M4).
 bevy = { version = "0.20.1", default-features = false, features = [
     # The app frame.

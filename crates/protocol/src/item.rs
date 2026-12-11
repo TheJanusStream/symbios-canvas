@@ -1,11 +1,15 @@
 //! Items: what a board shows, as an agent puts it and as the board holds it.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::de::{self, DeserializeSeed, Deserializer, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
-use crate::{Bytes, Code, Failure, Id, MAX_CONTENT_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS};
+use crate::{
+    Bytes, Code, ContentHash, Failure, Id, MAX_CONTENT_BYTES, MAX_LABEL_BYTES, MAX_TABLE_CELLS,
+    MAX_TABLE_COLUMNS,
+};
 
 /// An item as an agent puts it on a board: `item_put`. A put on an id the board already has replaces that item in
 /// place, where it stands in the layout and in the board's order.
@@ -24,13 +28,52 @@ pub struct Item {
     pub content: Content,
 }
 
-/// What an item shows, by its `kind`.
+impl Item {
+    /// Whether its words keep to [`MAX_LABEL_BYTES`]: its title, its caption, and an image's `alt`.
+    pub fn check_labels(&self) -> Result<(), Failure> {
+        let alt = match &self.content {
+            Content::Image { alt, .. } | Content::Stored { alt, .. } => alt.as_deref(),
+            _ => None,
+        };
+        for (what, label) in [
+            ("title", self.title.as_deref()),
+            ("caption", self.caption.as_deref()),
+            ("alt", alt),
+        ] {
+            if let Some(label) = label {
+                check_label(what, label)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a title, a caption or an image's words, which `what` names, keep to [`MAX_LABEL_BYTES`].
+pub fn check_label(what: &str, label: &str) -> Result<(), Failure> {
+    if label.len() <= MAX_LABEL_BYTES {
+        return Ok(());
+    }
+    Err(Failure::new(
+        Code::TooLarge,
+        format!(
+            "the {what} holds {} bytes, past the cap of {MAX_LABEL_BYTES}",
+            label.len()
+        ),
+        format!(
+            "keep the {what} to words read at a glance, and put longer text in an item of its own"
+        ),
+    ))
+}
+
+/// What an item shows, by its `kind`: the content itself, or, in place of the kind's own field, the `hash` of a
+/// content the canvas's store holds ([`Content::Stored`]).
 ///
 /// It is read through a flat shape of every kind's fields, so that serde reads a large table straight into place
 /// rather than copying it into a tree first, as it does for an enum whose tag decides its shape. A table's columns
-/// and cells are counted as they are read, and reading stops past [`MAX_TABLE_COLUMNS`] or [`MAX_TABLE_CELLS`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", try_from = "ContentWire")]
+/// and cells are counted as they are read, and reading stops past [`MAX_TABLE_COLUMNS`] or [`MAX_TABLE_CELLS`]. It
+/// is written as the same flat object: `kind`, and the fields it has.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "ContentWire")]
 pub enum Content {
     /// Plain text, shown as written.
     Text {
@@ -57,6 +100,98 @@ pub enum Content {
         /// The rows, top to bottom, each with one cell per column.
         rows: Vec<Vec<Cell>>,
     },
+    /// A content the canvas's store holds already, named by its hash in place of the kind's own field, so that it
+    /// travels once: `content_put` keeps one and answers its hash. Its bytes are what [`Content::stored`] gives for
+    /// the kind: a text's UTF-8, an image's file, a table as the JSON object of its columns and rows. The canvas
+    /// checks them as the kind when an item names them.
+    Stored {
+        /// The kind it shows as.
+        kind: Kind,
+        /// The content's hash.
+        hash: ContentHash,
+        /// For an image, words that stand in for it where it cannot be seen.
+        alt: Option<String>,
+    },
+}
+
+impl Serialize for Content {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut flat = ContentOut {
+            kind: self.kind(),
+            ..ContentOut::default()
+        };
+        match self {
+            Self::Text { text } => flat.text = Some(text),
+            Self::Markdown { markdown } => flat.markdown = Some(markdown),
+            Self::Image { image, alt } => {
+                flat.image = Some(image);
+                flat.alt = alt.as_deref();
+            }
+            Self::Table { columns, rows } => {
+                flat.columns = Some(columns);
+                flat.rows = Some(rows);
+            }
+            Self::Stored { hash, alt, .. } => {
+                flat.hash = Some(hash);
+                flat.alt = alt.as_deref();
+            }
+        }
+        flat.serialize(serializer)
+    }
+}
+
+/// The flat shape a [`Content`] is written in: `kind`, and the fields it has.
+#[derive(Default, Serialize)]
+struct ContentOut<'a> {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    markdown: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<&'a Bytes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    columns: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows: Option<&'a [Vec<Cell>]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash: Option<&'a ContentHash>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alt: Option<&'a str>,
+}
+
+/// The kinds an item can be, as `kind` names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// Plain text.
+    Text,
+    /// Markdown.
+    Markdown,
+    /// A PNG or JPEG image.
+    Image,
+    /// A table.
+    Table,
+}
+
+impl Kind {
+    /// Every kind, in the order of [`Content::KINDS`].
+    pub const ALL: [Self; 4] = [Self::Text, Self::Markdown, Self::Image, Self::Table];
+
+    /// The kind's name, as `kind` carries it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Markdown => "markdown",
+            Self::Image => "image",
+            Self::Table => "table",
+        }
+    }
+
+    /// The kind named `name`, if there is one.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
 }
 
 impl Content {
@@ -70,15 +205,28 @@ impl Content {
             Self::Markdown { .. } => "markdown",
             Self::Image { .. } => "image",
             Self::Table { .. } => "table",
+            Self::Stored { kind, .. } => kind.name(),
         }
     }
 
     /// Whether the canvas can show this: no content past [`MAX_CONTENT_BYTES`], an image in a format it reads, a
-    /// table whose rows and columns agree and that keeps to [`MAX_TABLE_COLUMNS`] and [`MAX_TABLE_CELLS`].
+    /// table whose rows and columns agree and that keeps to [`MAX_TABLE_COLUMNS`] and [`MAX_TABLE_CELLS`]. A content
+    /// named by its hash is checked by the canvas, from its store, when an item names it.
     pub fn check(&self) -> Result<(), Failure> {
-        let size = match self {
-            Self::Text { text } => text.len(),
-            Self::Markdown { markdown } => markdown.len(),
+        match self {
+            Self::Stored { .. } => Ok(()),
+            _ => self.stored().map(drop),
+        }
+    }
+
+    /// The content as the canvas keeps it, once [checked](Content::check): the bytes a held item's `hash` names
+    /// and its `size` counts. A text's or a Markdown source's UTF-8, an image's file, and a table as the JSON object
+    /// of its `columns` and `rows` ([`StoredTable`]). A content named by its hash carries no bytes: the store holds
+    /// them, and asking for them here is a bug.
+    pub fn stored(&self) -> Result<Cow<'_, [u8]>, Failure> {
+        let stored = match self {
+            Self::Text { text } => Cow::Borrowed(text.as_bytes()),
+            Self::Markdown { markdown } => Cow::Borrowed(markdown.as_bytes()),
             Self::Image { image, .. } => {
                 if ImageFormat::sniff(image.as_slice()).is_none() {
                     return Err(Failure::new(
@@ -87,26 +235,53 @@ impl Content {
                         "convert it to PNG or JPEG first",
                     ));
                 }
-                image.len()
+                Cow::Borrowed(image.as_slice())
             }
             Self::Table { columns, rows } => {
                 check_table(columns, rows)?;
-                // The whole table as it is written, column names and all.
-                serde_json::to_vec(&(columns, rows)).map_or(usize::MAX, |json| json.len())
+                Cow::Owned(
+                    serde_json::to_vec(&StoredTable { columns, rows }).map_err(|error| {
+                        Failure::new(
+                            Code::Internal,
+                            format!("the table could not be written as JSON: {error}"),
+                            "this is a bug in the canvas: report it with the table",
+                        )
+                    })?,
+                )
+            }
+            Self::Stored { hash, .. } => {
+                return Err(Failure::new(
+                    Code::Internal,
+                    format!(
+                        "the content `{hash}` is named by its hash, and its bytes are in the canvas's store"
+                    ),
+                    "this is a bug: report it with the call",
+                ));
             }
         };
-        if size > MAX_CONTENT_BYTES {
+        if stored.len() > MAX_CONTENT_BYTES {
             return Err(Failure::new(
                 Code::TooLarge,
                 format!(
-                    "the {} holds {size} bytes, past the cap of {MAX_CONTENT_BYTES}",
-                    self.kind()
+                    "the {} holds {} bytes, past the cap of {MAX_CONTENT_BYTES}",
+                    self.kind(),
+                    stored.len()
                 ),
                 "show less at once: scale an image down, or split a text or a table over several items",
             ));
         }
-        Ok(())
+        Ok(stored)
     }
+}
+
+/// A table as the canvas keeps it, and reads it back: `{"columns": [...], "rows": [[...], ...]}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredTable<C = Vec<String>, R = Vec<Vec<Cell>>> {
+    /// The columns' names, left to right.
+    pub columns: C,
+    /// The rows, top to bottom, each with one cell per column.
+    pub rows: R,
 }
 
 /// Whether a table's rows and columns agree, and the table keeps to its caps.
@@ -153,23 +328,102 @@ fn table_too_large() -> Failure {
     )
 }
 
+/// The failure for the tables of one call that hold more cells together than one table may ([`SharedCells`]).
+fn tables_too_large() -> Failure {
+    Failure::new(
+        Code::TooLarge,
+        format!(
+            "the tables one call carries hold at most {MAX_TABLE_CELLS} cells together, each row counting as one \
+             cell more"
+        ),
+        "name a large table by its hash: keep it with `content_put` first, as `canvas board apply` does with a \
+         table it reads from a file",
+    )
+}
+
+thread_local! {
+    /// The cells the tables read on this thread may still hold together, while a [`SharedCells`] lives; none
+    /// otherwise, when each table has [`MAX_TABLE_CELLS`] of its own.
+    static SHARED_CELLS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// While it lives, the tables read on this thread take their cells from one budget of [`MAX_TABLE_CELLS`], so that
+/// the tables of one call hold no more together than one table may: the canvas reads a `board_apply` or a
+/// `board_patch` so, which may carry many, and a client reads a document or a patch so before it sends one. A table read past what is left is refused as
+/// one past its caps is ([`table_cap_failure`]). It belongs to the thread it began on.
+pub struct SharedCells {
+    /// What was left when it began, given back when it ends.
+    before: Option<usize>,
+    /// Not sent to another thread, whose budget it is not.
+    _here: std::marker::PhantomData<*const ()>,
+}
+
+impl SharedCells {
+    /// Begins one budget for the tables read on this thread from now on.
+    pub fn begin() -> Self {
+        Self {
+            before: SHARED_CELLS.replace(Some(MAX_TABLE_CELLS)),
+            _here: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for SharedCells {
+    fn drop(&mut self) {
+        SHARED_CELLS.set(self.before);
+    }
+}
+
+/// A table as the canvas's store keeps it, the JSON object of its `columns` and `rows` ([`StoredTable`]), read with
+/// its columns and cells counted as they are read, and checked as a put of the table is. A content named by its hash
+/// as a table is read so, as nothing but its hash says what the bytes are.
+pub fn read_table(bytes: &[u8]) -> Result<StoredTable, Failure> {
+    let read: CappedTable = serde_json::from_slice(bytes).map_err(|error| {
+        table_cap_failure(&error).unwrap_or_else(|| {
+            Failure::new(
+                Code::BadContent,
+                format!("the content is not a table as the canvas keeps one: {error}"),
+                "a table in the store is the JSON object of its columns and rows, which `canvas content put --kind \
+                 table` writes from CSV or JSON",
+            )
+        })
+    })?;
+    let (columns, rows) = (
+        read.columns.unwrap_or_default(),
+        read.rows.unwrap_or_default(),
+    );
+    check_table(&columns, &rows)?;
+    Ok(StoredTable { columns, rows })
+}
+
+/// A stored table as [`read_table`] reads it: both fields must be there, each counted against the caps.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CappedTable {
+    #[serde(deserialize_with = "capped_columns")]
+    columns: Option<Vec<String>>,
+    #[serde(deserialize_with = "capped_rows")]
+    rows: Option<Vec<Vec<Cell>>>,
+}
+
 /// The failure for a read that stopped where a table passed its caps, when `error` is that; `None` for any other
 /// fault, which is one of shape. The caps are the one fault reading finds that is not a shape, and they keep the
-/// code [`Code::TooLarge`] that [`Content::check`] gives them.
-pub(crate) fn table_cap_failure(error: &serde_json::Error) -> Option<Failure> {
-    let failure = table_too_large();
+/// code [`Code::TooLarge`] that [`Content::check`] gives them, wherever an item is read: in a call, or in a
+/// document a client reads.
+pub fn table_cap_failure(error: &serde_json::Error) -> Option<Failure> {
     let message = error.to_string();
-    message
-        .starts_with(&failure.message)
-        .then_some(Failure { message, ..failure })
+    [table_too_large(), tables_too_large()]
+        .into_iter()
+        .find(|failure| message.starts_with(&failure.message))
+        .map(|failure| Failure { message, ..failure })
 }
 
 /// The flat shape [`Content`] is read through: the kind, and every kind's fields, of which the kind's own must be
-/// there and no other.
+/// there and no other: its content, or `hash` in its place.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContentWire {
-    kind: KindName,
+    kind: Kind,
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
@@ -182,40 +436,30 @@ struct ContentWire {
     columns: Option<Vec<String>>,
     #[serde(default, deserialize_with = "capped_rows")]
     rows: Option<Vec<Vec<Cell>>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum KindName {
-    Text,
-    Markdown,
-    Image,
-    Table,
+    #[serde(default)]
+    hash: Option<ContentHash>,
 }
 
 impl TryFrom<ContentWire> for Content {
     type Error = String;
 
     fn try_from(wire: ContentWire) -> Result<Self, Self::Error> {
-        let name = match wire.kind {
-            KindName::Text => "text",
-            KindName::Markdown => "markdown",
-            KindName::Image => "image",
-            KindName::Table => "table",
-        };
+        let name = wire.kind.name();
         let present = [
             ("text", wire.text.is_some()),
             ("markdown", wire.markdown.is_some()),
             ("image", wire.image.is_some()),
-            ("alt", wire.alt.is_some()),
             ("columns", wire.columns.is_some()),
             ("rows", wire.rows.is_some()),
+            ("hash", wire.hash.is_some()),
+            ("alt", wire.alt.is_some()),
         ];
-        let own: &[&str] = match wire.kind {
-            KindName::Text => &["text"],
-            KindName::Markdown => &["markdown"],
-            KindName::Image => &["image", "alt"],
-            KindName::Table => &["columns", "rows"],
+        // The kind's own fields, those that carry its content first, in the order `describe` lists them.
+        let (carry, own): (&[&str], &[&str]) = match wire.kind {
+            Kind::Text => (&["text"], &["text", "hash"]),
+            Kind::Markdown => (&["markdown"], &["markdown", "hash"]),
+            Kind::Image => (&["image"], &["image", "hash", "alt"]),
+            Kind::Table => (&["columns", "rows"], &["columns", "rows", "hash"]),
         };
         if let Some((field, _)) = present
             .iter()
@@ -226,19 +470,45 @@ impl TryFrom<ContentWire> for Content {
                 own.join(", ")
             ));
         }
+        let carried = carry
+            .iter()
+            .any(|field| present.iter().any(|(given, here)| given == field && *here));
+        let carries = carry
+            .iter()
+            .map(|field| format!("`{field}`"))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        if let Some(hash) = wire.hash {
+            if carried {
+                let place = if carry.len() == 1 { "its" } else { "their" };
+                return Err(format!(
+                    "a {name} item gives {carries}, or `hash` in {place} place, not both"
+                ));
+            }
+            return Ok(Self::Stored {
+                kind: wire.kind,
+                hash,
+                alt: wire.alt,
+            });
+        }
+        if !carried {
+            return Err(format!(
+                "a {name} item needs {carries}, or `hash` for a content the canvas's store holds"
+            ));
+        }
         let missing = |field: &str| format!("a {name} item needs `{field}`");
         Ok(match wire.kind {
-            KindName::Text => Self::Text {
+            Kind::Text => Self::Text {
                 text: wire.text.ok_or_else(|| missing("text"))?,
             },
-            KindName::Markdown => Self::Markdown {
+            Kind::Markdown => Self::Markdown {
                 markdown: wire.markdown.ok_or_else(|| missing("markdown"))?,
             },
-            KindName::Image => Self::Image {
+            Kind::Image => Self::Image {
                 image: wire.image.ok_or_else(|| missing("image"))?,
                 alt: wire.alt,
             },
-            KindName::Table => Self::Table {
+            Kind::Table => Self::Table {
                 columns: wire.columns.ok_or_else(|| missing("columns"))?,
                 rows: wire.rows.ok_or_else(|| missing("rows"))?,
             },
@@ -274,7 +544,8 @@ fn capped_columns<'de, D: Deserializer<'de>>(
     deserializer.deserialize_seq(Columns).map(Some)
 }
 
-/// A table's rows, read with their cells counted against [`MAX_TABLE_CELLS`], each row as one cell more.
+/// A table's rows, read with their cells counted against [`MAX_TABLE_CELLS`], each row as one cell more, and while a
+/// [`SharedCells`] lives, against what the tables read before it left of their budget.
 fn capped_rows<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<Vec<Cell>>>, D::Error> {
@@ -288,26 +559,40 @@ fn capped_rows<'de, D: Deserializer<'de>>(
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Vec<Cell>>, A::Error> {
-            let mut budget = MAX_TABLE_CELLS;
+            let shared = SHARED_CELLS.get();
+            let start = shared.map_or(MAX_TABLE_CELLS, |left| left.min(MAX_TABLE_CELLS));
+            // Where what the tables before left binds tighter than a table's own cap, running out is theirs.
+            let past = if start < MAX_TABLE_CELLS {
+                tables_too_large
+            } else {
+                table_too_large
+            };
+            let mut budget = start;
             let mut rows = Vec::new();
             while let Some(row) = seq.next_element_seed(Row {
                 budget: &mut budget,
+                past,
             })? {
                 rows.push(row);
+            }
+            if let Some(left) = shared {
+                SHARED_CELLS.set(Some(left - (start - budget)));
             }
             Ok(rows)
         }
     }
 
-    /// One row, taking one unit of the table's budget for itself and one for each cell, as they are read.
+    /// One row, taking one unit of the table's budget for itself and one for each cell, as they are read, and
+    /// failing with `past` where the budget runs out.
     struct Row<'b> {
         budget: &'b mut usize,
+        past: fn() -> Failure,
     }
 
-    fn spend<E: de::Error>(budget: &mut usize) -> Result<(), E> {
+    fn spend<E: de::Error>(budget: &mut usize, past: fn() -> Failure) -> Result<(), E> {
         *budget = budget
             .checked_sub(1)
-            .ok_or_else(|| E::custom(table_too_large().message))?;
+            .ok_or_else(|| E::custom(past().message))?;
         Ok(())
     }
 
@@ -327,10 +612,10 @@ fn capped_rows<'de, D: Deserializer<'de>>(
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<Cell>, A::Error> {
-            spend(self.budget)?;
+            spend(self.budget, self.past)?;
             let mut row = Vec::new();
             while let Some(cell) = seq.next_element::<Cell>()? {
-                spend(self.budget)?;
+                spend(self.budget, self.past)?;
                 row.push(cell);
             }
             Ok(row)
@@ -495,6 +780,18 @@ pub enum HeldContent {
     },
 }
 
+impl HeldContent {
+    /// The kind's name, as `kind` carries it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Text { .. } => "text",
+            Self::Markdown { .. } => "markdown",
+            Self::Image { .. } => "image",
+            Self::Table { .. } => "table",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,6 +883,161 @@ mod tests {
     fn the_kind_may_come_after_its_fields() {
         let content: Content = serde_json::from_str(r#"{"text": "x", "kind": "text"}"#).unwrap();
         assert_eq!(content, Content::Text { text: "x".into() });
+    }
+
+    #[test]
+    fn a_content_the_store_holds_is_named_by_its_hash_in_place_of_its_own_field() {
+        let hash = ContentHash::of(b"the plan");
+        for (content, wire) in [
+            (
+                Content::Stored {
+                    kind: Kind::Text,
+                    hash: hash.clone(),
+                    alt: None,
+                },
+                json!({ "kind": "text", "hash": hash }),
+            ),
+            (
+                Content::Stored {
+                    kind: Kind::Image,
+                    hash: hash.clone(),
+                    alt: Some("a red patch".into()),
+                },
+                json!({ "kind": "image", "hash": hash, "alt": "a red patch" }),
+            ),
+            (
+                Content::Stored {
+                    kind: Kind::Table,
+                    hash: hash.clone(),
+                    alt: None,
+                },
+                json!({ "kind": "table", "hash": hash }),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&content).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<Content>(wire.clone()).unwrap(),
+                content
+            );
+            assert_eq!(
+                serde_json::from_str::<Content>(&wire.to_string()).unwrap(),
+                content
+            );
+            assert!(
+                content.check().is_ok(),
+                "the canvas checks it from its store"
+            );
+            assert_eq!(content.stored().unwrap_err().code, Code::Internal);
+        }
+        let stored_alt = Item {
+            id: id("figure"),
+            title: None,
+            caption: None,
+            content: Content::Stored {
+                kind: Kind::Image,
+                hash: hash.clone(),
+                alt: Some("a".repeat(MAX_LABEL_BYTES + 1)),
+            },
+        };
+        assert_eq!(stored_alt.check_labels().unwrap_err().code, Code::TooLarge);
+    }
+
+    #[test]
+    fn a_hash_beside_the_content_it_stands_for_or_a_hash_that_is_none_is_refused() {
+        let hash = ContentHash::of(b"x").to_string();
+        for (wrong, reason) in [
+            (
+                json!({"kind": "text", "text": "x", "hash": hash}),
+                "`text`, or `hash` in its place, not both",
+            ),
+            (
+                json!({"kind": "image", "image": "iVBORw0KGgo=", "hash": hash}),
+                "not both",
+            ),
+            (
+                json!({"kind": "table", "columns": ["a"], "hash": hash}),
+                "`columns` and `rows`, or `hash` in their place",
+            ),
+            (
+                json!({"kind": "table", "rows": [], "hash": hash}),
+                "not both",
+            ),
+            (json!({"kind": "text", "hash": "5e1f"}), "32 lowercase"),
+            (
+                json!({"kind": "text", "hash": hash, "alt": "y"}),
+                "no `alt`",
+            ),
+            (json!({"kind": "markdown"}), "needs `markdown`, or `hash`"),
+            (
+                json!({"kind": "table"}),
+                "needs `columns` and `rows`, or `hash`",
+            ),
+        ] {
+            let error = serde_json::from_value::<Content>(wrong.clone()).unwrap_err();
+            assert!(error.to_string().contains(reason), "{wrong}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_stored_table_reads_with_its_caps_and_checks_and_anything_else_does_not() {
+        let table = Content::Table {
+            columns: vec!["build".into()],
+            rows: vec![vec![Cell::Text("0.26.2".into())], vec![Cell::Empty]],
+        };
+        let kept = table.stored().unwrap();
+
+        let read = read_table(&kept).unwrap();
+
+        let Content::Table { columns, rows } = table else {
+            unreachable!()
+        };
+        assert_eq!(read, StoredTable { columns, rows });
+        for (bytes, code, reason) in [
+            (
+                &b"build,seconds\n0.26.2,41\n"[..],
+                Code::BadContent,
+                "not a table",
+            ),
+            (
+                &br#"{"columns": ["a", "b"], "rows": [[1]]}"#[..],
+                Code::BadContent,
+                "row 1 has 1 cells",
+            ),
+            (
+                &br#"{"columns": [], "rows": []}"#[..],
+                Code::BadContent,
+                "no columns",
+            ),
+            (&br#"{"columns": ["a"]}"#[..], Code::BadContent, "rows"),
+            (
+                &br#"{"columns": ["a"], "rows": [], "colour": 1}"#[..],
+                Code::BadContent,
+                "colour",
+            ),
+        ] {
+            let failure = read_table(bytes).unwrap_err();
+            assert_eq!(failure.code, code, "{}", failure.message);
+            assert!(failure.message.contains(reason), "{}", failure.message);
+        }
+        let empty_rows = format!(
+            r#"{{"columns": ["n"], "rows": [{}]}}"#,
+            vec!["[]"; MAX_TABLE_CELLS + 1].join(",")
+        );
+        assert_eq!(
+            read_table(empty_rows.as_bytes()).unwrap_err().code,
+            Code::TooLarge
+        );
+    }
+
+    #[test]
+    fn every_kind_is_named_as_content_names_it() {
+        let names: Vec<&str> = Kind::ALL.iter().map(|kind| kind.name()).collect();
+        assert_eq!(names, Content::KINDS);
+        for kind in Kind::ALL {
+            assert_eq!(Kind::named(kind.name()), Some(kind));
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.name());
+        }
+        assert_eq!(Kind::named("video"), None);
     }
 
     #[test]
@@ -704,6 +1156,39 @@ mod tests {
     }
 
     #[test]
+    fn content_is_kept_as_its_bytes_and_a_table_as_the_json_of_its_columns_and_rows() {
+        let text = Content::Text {
+            text: "the plan".into(),
+        };
+        let png = Content::Image {
+            image: Bytes(PNG.to_vec()),
+            alt: Some("a figure".into()),
+        };
+        let table = Content::Table {
+            columns: vec!["build".into(), "seconds".into()],
+            rows: vec![vec![Cell::Text("0.26.2".into()), Cell::Number(41.into())]],
+        };
+
+        let kept = table.stored().unwrap();
+
+        assert_eq!(text.stored().unwrap().as_ref(), b"the plan");
+        assert_eq!(
+            png.stored().unwrap().as_ref(),
+            PNG,
+            "the file alone, without its alt"
+        );
+        assert_eq!(
+            std::str::from_utf8(&kept).unwrap(),
+            r#"{"columns":["build","seconds"],"rows":[["0.26.2",41]]}"#
+        );
+        let read: StoredTable = serde_json::from_slice(&kept).unwrap();
+        let Content::Table { columns, rows } = table else {
+            unreachable!()
+        };
+        assert_eq!(read, StoredTable { columns, rows });
+    }
+
+    #[test]
     fn a_table_whose_rows_and_columns_disagree_is_refused_with_the_row() {
         let ragged = Content::Table {
             columns: vec!["a".into(), "b".into()],
@@ -741,6 +1226,45 @@ mod tests {
             rows: vec![],
         };
         assert_eq!(long_name.check().unwrap_err().code, Code::TooLarge);
+    }
+
+    #[test]
+    fn a_title_caption_or_alt_past_its_cap_is_refused_and_one_at_the_cap_is_not() {
+        let item = |title: usize, caption: usize, alt: usize| Item {
+            id: Id::new("figure").unwrap(),
+            title: Some("t".repeat(title)),
+            caption: Some("c".repeat(caption)),
+            content: Content::Image {
+                image: Bytes(b"\x89PNG\r\n\x1a\n".to_vec()),
+                alt: Some("a".repeat(alt)),
+            },
+        };
+        let most = MAX_LABEL_BYTES;
+
+        let at_the_cap = item(most, most, most).check_labels();
+        let refused: Vec<Failure> = [
+            item(most + 1, 0, 0),
+            item(0, most + 1, 0),
+            item(0, 0, most + 1),
+        ]
+        .iter()
+        .map(|item| item.check_labels().unwrap_err())
+        .collect();
+
+        assert!(at_the_cap.is_ok());
+        for (failure, what) in refused.iter().zip(["title", "caption", "alt"]) {
+            assert_eq!(failure.code, Code::TooLarge);
+            assert!(
+                failure.message.starts_with(&format!("the {what} holds")),
+                "{}",
+                failure.message
+            );
+        }
+        assert!(
+            check_label("title", &"é".repeat(most / 2)).is_ok(),
+            "counted in bytes"
+        );
+        assert!(check_label("title", &"é".repeat(most / 2 + 1)).is_err());
     }
 
     #[test]

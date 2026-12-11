@@ -3,7 +3,6 @@
 //! Wayland neither tells a client where its window is nor lets it choose, so under Wayland only the size is
 //! remembered, and the compositor places the window.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -67,15 +66,6 @@ impl Geometry {
             ..default()
         }
     }
-}
-
-/// Where the geometry is kept: `$XDG_STATE_HOME/symbios-canvas/window.json`, or `~/.local/state/...` when that is
-/// not set to an absolute path. `None` without a home to put it in.
-pub fn path_from(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let absolute = |name: &str| env(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
-    let base =
-        absolute("XDG_STATE_HOME").or_else(|| Some(absolute("HOME")?.join(".local/state")))?;
-    Some(base.join("symbios-canvas").join("window.json"))
 }
 
 /// The geometry kept at `path`: `None` when there is none, or when it does not read as one a window can take.
@@ -187,35 +177,6 @@ fn save_on_exit(mut exits: MessageReader<AppExit>, remembered: Res<Remembered>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
-        move |name| {
-            pairs
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| OsString::from(value))
-        }
-    }
-
-    #[test]
-    fn the_file_lives_in_the_state_home_or_under_the_home() {
-        assert_eq!(
-            path_from(env(&[("XDG_STATE_HOME", "/s"), ("HOME", "/h")])),
-            Some(PathBuf::from("/s/symbios-canvas/window.json"))
-        );
-        for state in [
-            vec![("HOME", "/h")],
-            vec![("XDG_STATE_HOME", "rel"), ("HOME", "/h")],
-        ] {
-            assert_eq!(
-                path_from(env(&state)),
-                Some(PathBuf::from("/h/.local/state/symbios-canvas/window.json")),
-                "{state:?}"
-            );
-        }
-        assert_eq!(path_from(env(&[])), None);
-        assert_eq!(path_from(env(&[("HOME", "")])), None);
-    }
 
     #[test]
     fn a_geometry_out_of_range_or_not_a_number_is_not_used() {

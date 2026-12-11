@@ -3,8 +3,9 @@
 //! In every `json` block, a call must be one the canvas reads, and the answer below it must fit that call's result,
 //! field for field. Events must be ones the crate writes, and layout nodes must read as layouts. A call in a `text`
 //! block may be refused, and then the answer below it must be the very failure the crate gives. A `json printed`
-//! block holds what the command line prints in place of an answer. Every request must have an example, and the
-//! tables of codes, kinds and limits must say what the crate says.
+//! block holds what the command line prints in place of an answer. Every request must have an example, the tables
+//! of codes, kinds and limits must say what the crate says, and each kind's fields must be those the crate describes.
+//! A description shows the crate's limits and requests, and each field and kind it shows as the crate describes it.
 
 use std::collections::BTreeSet;
 use std::fmt::Display;
@@ -13,29 +14,16 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use symbios_canvas_protocol::{
-    Answer, Board, BoardCreated, BoardList, BoardRemoved, BoardShown, Code, Content, Event,
-    EventKind, EventPage, Id, ItemRemoved, ItemWritten, LayoutWritten, MAX_CONTENT_BYTES,
-    MAX_LINE_BYTES, MAX_SMALL_LINE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_WAIT_SECS, Node,
-    Size, SnapshotSaved, SnapshotTaken, Status, read_call,
+    Answer, Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
+    Code, Content, ContentKept, ContentLacking, Event, EventKind, EventPage, Id, ItemRemoved,
+    ItemWritten, LayoutWritten, MAX_ANSWER_SECS, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES,
+    MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES,
+    MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES,
+    MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_WAIT_SECS, Node, PROTOCOL_VERSION,
+    Request, Size, SnapshotSaved, SnapshotTaken, Status, describe, read_call,
 };
 
 const PAGE: &str = include_str!("../../../docs/protocol.md");
-
-/// Every request the protocol has, by its `command`.
-const COMMANDS: [&str; 12] = [
-    "status",
-    "stop",
-    "board_new",
-    "board_list",
-    "board_get",
-    "board_remove",
-    "board_show",
-    "item_put",
-    "item_remove",
-    "layout_set",
-    "snapshot",
-    "events",
-];
 
 /// A fenced block of the page: its info string and its lines.
 struct Block<'a> {
@@ -96,7 +84,10 @@ fn check_result(command: &str, result: &Value) {
     match command {
         "status" => fits::<Status>(result),
         "stop" => assert_eq!(result, &Value::Null, "stop answers null"),
+        "describe" => check_description(result),
         "board_new" => fits::<BoardCreated>(result),
+        "board_apply" => fits::<BoardApplied>(result),
+        "board_patch" => fits::<BoardPatched>(result),
         "board_list" => fits::<BoardList>(result),
         "board_get" => fits::<Board>(result),
         "board_remove" => fits::<BoardRemoved>(result),
@@ -104,6 +95,8 @@ fn check_result(command: &str, result: &Value) {
         "item_put" => fits::<ItemWritten>(result),
         "item_remove" => fits::<ItemRemoved>(result),
         "layout_set" => fits::<LayoutWritten>(result),
+        "content_put" => fits::<ContentKept>(result),
+        "content_has" => fits::<ContentLacking>(result),
         "snapshot" => fits::<SnapshotTaken>(result),
         "events" => {
             let events = result["events"]
@@ -122,6 +115,48 @@ fn check_result(command: &str, result: &Value) {
         }
         other => panic!("the page shows a result for `{other}`, which has no result type here"),
     }
+}
+
+/// That a description on the page fits [`describe::Description`] and says what the crate says: all of the crate's
+/// limits, every request of the protocol in its order, and each field and kind it shows, of which the page shows a
+/// few, as the crate describes it.
+fn check_description(result: &Value) {
+    fits::<describe::Description>(result);
+    let shown: describe::Description = serde_json::from_value(result.clone()).unwrap();
+    assert_eq!(shown.protocol, PROTOCOL_VERSION);
+    assert_eq!(shown.limits, describe::limits(), "a description's limits");
+    // The page shows a canvas that answers every request.
+    assert_eq!(
+        shown.requests,
+        Request::COMMANDS,
+        "a description's requests"
+    );
+    let (item, layout, kinds) = (
+        describe::item_fields(),
+        describe::layout_fields(),
+        describe::kinds(),
+    );
+    for (field, of) in shown
+        .item
+        .iter()
+        .map(|field| (field, &item))
+        .chain(shown.layout.iter().map(|field| (field, &layout)))
+    {
+        assert!(
+            of.contains(field),
+            "{field:?} is not as the crate describes it"
+        );
+    }
+    for kind in &shown.kinds {
+        assert!(
+            kinds.contains(kind),
+            "{kind:?} is not as the crate describes it"
+        );
+    }
+    assert!(
+        !shown.item.is_empty() && !shown.kinds.is_empty() && !shown.layout.is_empty(),
+        "the page shows a field of an item, a kind and a field of a node"
+    );
 }
 
 /// Events only serialize, so an event on the page is rebuilt from its fields and written back: a key that is
@@ -245,6 +280,25 @@ fn first_column(header: &str) -> Vec<String> {
         .collect()
 }
 
+/// The fields a cell of the page's kinds table names, in its order: each name in backticks that a colon follows, or
+/// `, optional`, which marks it optional. Other words in backticks, such as `null`, are not fields.
+fn fields_named(cell: &str) -> Vec<(String, bool)> {
+    let mut named = Vec::new();
+    let mut rest = cell;
+    while let Some((_, opened)) = rest.split_once('`') {
+        let Some((name, after)) = opened.split_once('`') else {
+            break;
+        };
+        if after.starts_with(':') {
+            named.push((name.to_owned(), false));
+        } else if after.starts_with(", optional") {
+            named.push((name.to_owned(), true));
+        }
+        rest = after;
+    }
+    named
+}
+
 /// A number as the page writes it: `23,418,200`.
 fn thousands(number: impl Display) -> String {
     let digits = number.to_string();
@@ -333,8 +387,8 @@ fn every_example_on_the_page_is_one_the_crate_reads_and_answers_so() {
             block.language
         );
     }
-    assert!(pairs >= COMMANDS.len(), "only {pairs} examples");
-    for command in COMMANDS {
+    assert!(pairs >= Request::COMMANDS.len(), "only {pairs} examples");
+    for command in Request::COMMANDS {
         assert!(
             shown.contains(command),
             "the page has no example of `{command}`"
@@ -351,6 +405,33 @@ fn the_codes_and_kinds_on_the_page_are_the_crates() {
     let codes: Vec<&str> = Code::ALL.iter().map(|code| code.name()).collect();
     assert_eq!(first_column("| Code |"), codes);
     assert_eq!(first_column("| Kind | Fields |"), Content::KINDS);
+    // Each kind's row names the fields the crate describes for it, in its order, and no other, and says which of
+    // them are optional.
+    for (row, info) in table("| Kind | Fields |").iter().zip(describe::kinds()) {
+        let described: Vec<(String, bool)> = info
+            .fields
+            .iter()
+            .map(|field| (field.name.clone(), !field.required))
+            .collect();
+        assert_eq!(
+            fields_named(&row[1]),
+            described,
+            "the page's `{}` row, as (field, optional)",
+            info.kind
+        );
+    }
+    let items = PAGE
+        .split_once("## Items")
+        .and_then(|(_, after)| after.split_once("| Kind | Fields |"))
+        .expect("the page has an Items section with its table of kinds")
+        .0;
+    for field in describe::item_fields() {
+        assert!(
+            items.contains(&format!("`{}`", field.name)),
+            "the page's Items section does not name an item's `{}`",
+            field.name
+        );
+    }
     assert_eq!(
         first_column("| Kind | Fields in `board_get` |"),
         Content::KINDS
@@ -366,7 +447,23 @@ fn the_limits_on_the_page_are_the_crates() {
         ("A table's columns", thousands(MAX_TABLE_COLUMNS)),
         ("A table's cells", thousands(MAX_TABLE_CELLS)),
         (
-            "An `item_put` line",
+            "An image",
+            format!(
+                "{} pixels a side, {} pixels in all",
+                thousands(usize::try_from(MAX_IMAGE_SIDE).unwrap()),
+                thousands(usize::try_from(MAX_IMAGE_PIXELS).unwrap())
+            ),
+        ),
+        (
+            "A title, a caption",
+            format!("{} bytes", thousands(MAX_LABEL_BYTES)),
+        ),
+        ("A board's items", thousands(MAX_BOARD_ITEMS)),
+        ("A layout's nodes", thousands(MAX_LAYOUT_NODES)),
+        ("A layout's depth", thousands(MAX_LAYOUT_DEPTH)),
+        ("A patch's changes", thousands(MAX_PATCH_CHANGES)),
+        (
+            "An `item_put`, `content_put`, `board_apply` or `board_patch` line",
             format!("{} bytes", thousands(MAX_LINE_BYTES)),
         ),
         (
@@ -380,8 +477,20 @@ fn the_limits_on_the_page_are_the_crates() {
         ),
         ("A snapshot's PNG", mib(MAX_CONTENT_BYTES)),
         (
+            "Everything the canvas's store keeps",
+            format!("{} GiB", MAX_STORE_BYTES / (1024 * 1024 * 1024)),
+        ),
+        (
             "How long `events` waits",
             format!("{MAX_WAIT_SECS} seconds"),
+        ),
+        (
+            "How long the canvas takes to answer",
+            format!("{MAX_ANSWER_SECS} seconds"),
+        ),
+        (
+            "The socket's path",
+            format!("{MAX_SOCKET_PATH_BYTES} bytes"),
         ),
     ];
     let rows = table("| Limit |");

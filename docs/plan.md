@@ -235,10 +235,10 @@ not the protocol; a kit command would write it from the chord names):
 
 ### The kit
 
-- A kit command is a module of the CLI crate that turns a few arguments into a board document: `canvas ask`,
-  `canvas chart`, `canvas slides`, `canvas guitar chord`. `canvas help` lists it with an example. It is tested by
-  the document it writes and by a snapshot.
-- A one-off needs none of that: any script can write a document and hand it to `canvas apply`. One that proves
+- A kit command is a module of the CLI crate that turns a few arguments into a board document: `canvas show`, the
+  first (`crates/cli/src/kit/`), then `canvas ask`, `canvas chart`, `canvas slides`, `canvas guitar chord`.
+  `canvas help` lists it with an example. It is tested by the document it writes and by a snapshot.
+- A one-off needs none of that: any script can write a document and hand it to `canvas board apply`. One that proves
   itself moves into the kit.
 - A helper is a kit command that stays: it reads `canvas watch` and answers events with patches, for logic a board
   cannot hold.
@@ -265,9 +265,9 @@ and logs, `$XDG_CONFIG_HOME/symbios-canvas/` the person's settings (sound, notif
 
 ```text
 canvas start | status | stop | restart
-canvas show FILE... [--board B]                    from files to a board, in one short command
-canvas apply <board> (--file F | --stdin)          a whole board from one document; --show, --snapshot F.png
-canvas patch <board> (--file F | --stdin)          several small changes as one revision
+canvas show FILE... [--board B] [--title T]        from files to a board, in one short command
+canvas board apply <board> (--file F | --stdin)    a whole board from one document; --show, --snapshot F.png
+canvas board patch <board> (--file F | --stdin)    several small changes as one revision
 canvas board new | list | get | remove | show      [--session S]
 canvas item put | remove, canvas layout set        one change each
 canvas state get | set <board> [NAME[=VALUE]]...

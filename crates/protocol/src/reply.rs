@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Bytes, Event, HeldItem, Id, Node};
+use crate::{Bytes, ContentHash, Event, HeldItem, Id, Node};
 
 /// What `status` answers. `app` and `protocol` keep their names and meanings in every version, since `status` is
 /// answered whatever the version. The other fields may change in a later version: they read as 0 when a canvas
@@ -22,6 +22,9 @@ pub struct Status {
     /// How many boards the canvas holds.
     #[serde(default)]
     pub boards: u32,
+    /// The canvas's process id, for a person who has to end a canvas that no longer answers.
+    #[serde(default)]
+    pub pid: u32,
 }
 
 /// What `board_new` answers.
@@ -33,6 +36,33 @@ pub struct BoardCreated {
     pub revision: u64,
     /// Whether the board is new; false when the session had it already and it took the new title.
     pub created: bool,
+}
+
+/// What `board_apply` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardApplied {
+    /// The board.
+    pub board: Id,
+    /// Its revision now: 1 for a board the document made, one more when it changed one, and the revision as it was
+    /// when nothing changed.
+    pub revision: u64,
+    /// Whether the document made the board, which the session did not have.
+    pub created: bool,
+    /// Whether the document changed the board, and so made a revision: false when the board was already what it
+    /// says.
+    pub changed: bool,
+}
+
+/// What `board_patch` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardPatched {
+    /// The board.
+    pub board: Id,
+    /// Its revision now: one more when the patch changed it, and the revision as it was when nothing changed.
+    pub revision: u64,
+    /// Whether the patch changed the board, and so made a revision: false when its changes left the board as it
+    /// was.
+    pub changed: bool,
 }
 
 /// What `board_list` answers.
@@ -126,6 +156,23 @@ pub struct LayoutWritten {
     pub revision: u64,
 }
 
+/// What `content_put` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentKept {
+    /// The content's hash, by which an item names it.
+    pub hash: ContentHash,
+    /// Its length in bytes.
+    pub size: u64,
+}
+
+/// What `content_has` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentLacking {
+    /// The hashes asked about that the store lacks, each once, in the order they were asked: those to send with
+    /// `content_put` before an item names them.
+    pub lacking: Vec<ContentHash>,
+}
+
 /// What `snapshot` answers: the picture itself, which the command line writes where the agent asked. The canvas
 /// keeps no copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,8 +241,9 @@ mod tests {
                 uptime_secs: 3600,
                 sessions: 2,
                 boards: 5,
+                pid: 4242,
             },
-            json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5 }),
+            json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5, "pid": 4242 }),
         );
         round_trip(
             &BoardCreated {
@@ -204,6 +252,15 @@ mod tests {
                 created: true,
             },
             json!({ "board": "plan", "revision": 1, "created": true }),
+        );
+        round_trip(
+            &BoardApplied {
+                board: id("plan"),
+                revision: 4,
+                created: false,
+                changed: false,
+            },
+            json!({ "board": "plan", "revision": 4, "created": false, "changed": false }),
         );
         round_trip(
             &BoardList {
@@ -279,6 +336,20 @@ mod tests {
             },
             json!({ "board": "plan", "revision": 7 }),
         );
+        let hash = ContentHash::of(b"the plan");
+        round_trip(
+            &ContentKept {
+                hash: hash.clone(),
+                size: 8,
+            },
+            json!({ "hash": hash, "size": 8 }),
+        );
+        round_trip(
+            &ContentLacking {
+                lacking: vec![hash.clone()],
+            },
+            json!({ "lacking": [hash] }),
+        );
         round_trip(
             &SnapshotTaken {
                 png: Bytes(b"\x89PNG".to_vec()),
@@ -310,6 +381,7 @@ mod tests {
                 uptime_secs: 0,
                 sessions: 0,
                 boards: 4,
+                pid: 0,
             }
         );
     }

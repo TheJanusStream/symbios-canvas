@@ -3,6 +3,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::Id;
+
 /// One request's answer, and what the command line prints, as one JSON object: `{"ok": true, "result": ...}` when
 /// it worked, `{"ok": false, "error": {...}}` when it did not.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,6 +56,10 @@ pub struct Failure {
     pub message: String,
     /// What to do next.
     pub hint: String,
+    /// For a document with problems ([`Code::BadDocument`]), every problem found, each with its place. Empty, and
+    /// left out, for any other failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<Problem>,
 }
 
 impl Failure {
@@ -63,6 +69,40 @@ impl Failure {
             code,
             message: message.into(),
             hint: hint.into(),
+            problems: Vec::new(),
+        }
+    }
+
+    /// The failure for a document with `problems`, of which there is at least one: [`Code::BadDocument`], whose
+    /// message names the first, so that a reader of the message alone still learns what to fix first.
+    pub fn document(problems: Vec<Problem>) -> Self {
+        Self::problems_in("document", problems)
+    }
+
+    /// The failure for a patch with `problems`, such as a `board_patch` call, of which there is at least one: as
+    /// [`Failure::document`] says it, of a patch.
+    pub fn patch(problems: Vec<Problem>) -> Self {
+        Self::problems_in("patch", problems)
+    }
+
+    fn problems_in(what: &str, problems: Vec<Problem>) -> Self {
+        let first = problems.first().map_or_else(String::new, |first| {
+            format!(": {}: {}", first.at, first.message)
+        });
+        let message = match problems.len() {
+            1 => format!("the {what} has a problem, and nothing was changed{first}"),
+            count => format!(
+                "the {what} has {count} problems, and nothing was changed; the first{first}"
+            ),
+        };
+        Self {
+            code: Code::BadDocument,
+            message,
+            hint: format!(
+                "`problems` lists each, with where it is in the {what} (`at`), and what to do about it: fix them \
+                 all, and send the {what} again"
+            ),
+            problems,
         }
     }
 
@@ -79,6 +119,37 @@ impl Failure {
     }
 }
 
+/// One problem of a document, such as a `board_apply` or a `board_patch` call, or the file `canvas board apply` or
+/// `canvas board patch` reads: where it is, and what is wrong there, as a [`Failure`] of its own says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    /// Where in the document: `title`, `items`, `items[2]` for the third item, `layout`, `changes[2]` for the third
+    /// change of a patch, or for a document that does not read, its line and column.
+    pub at: String,
+    /// The id of the item the problem is in, when it has one that reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Id>,
+    /// The kind of problem, as a failure's code names it.
+    pub code: Code,
+    /// What is wrong.
+    pub message: String,
+    /// What to do about it.
+    pub hint: String,
+}
+
+impl Problem {
+    /// The problem that `failure` says, at `at`, in the item `item` when it is one.
+    pub fn new(at: impl Into<String>, item: Option<&Id>, failure: Failure) -> Self {
+        Self {
+            at: at.into(),
+            item: item.cloned(),
+            code: failure.code,
+            message: failure.message,
+            hint: failure.hint,
+        }
+    }
+}
+
 /// The kind of a [`Failure`]: a stable name, written in snake case, such as `no_such_board`.
 ///
 /// A name this build does not know, from a canvas of another build, reads as [`Code::Unknown`].
@@ -92,11 +163,16 @@ pub enum Code {
     BadRequest,
     /// The canvas and the client speak different protocol versions.
     ProtocolMismatch,
+    /// The running canvas is of an older build than the command line, and lacks what the call uses or may lack it: it
+    /// could not read the call, or does not answer its request. The canvas never answers with it: the command line
+    /// does, in place of the canvas's refusal, from the canvas's [`Description`](crate::describe::Description), which
+    /// names what it lacks where it shows it.
+    OlderCanvas,
     /// No canvas answers on the socket.
     NotRunning,
     /// A request that needs a session came without one.
     SessionRequired,
-    /// A name breaks the rules for an [`Id`](crate::Id).
+    /// A name breaks the rules for an [`Id`].
     BadId,
     /// The session has no board of that id.
     NoSuchBoard,
@@ -104,6 +180,9 @@ pub enum Code {
     NoSuchItem,
     /// The board has no revision of that number.
     NoSuchRevision,
+    /// The canvas's store has no content of that hash, or only a copy the disk spoiled: put it with `content_put`,
+    /// which mends a spoiled copy too.
+    NoSuchContent,
     /// Content the canvas cannot show: an image that is neither PNG nor JPEG, a table whose rows and columns
     /// disagree, a snapshot size out of range.
     BadContent,
@@ -113,6 +192,9 @@ pub enum Code {
     /// Content past [`MAX_CONTENT_BYTES`](crate::MAX_CONTENT_BYTES), a table past its caps, or a call line past
     /// its cap.
     TooLarge,
+    /// A document with problems, such as a `board_apply` or a `board_patch` call: nothing was changed, and the
+    /// failure's [`problems`](Failure::problems) list every problem found, each with its place and its own code.
+    BadDocument,
     /// The canvas's store has no room for more content.
     StoreFull,
     /// A file could not be read or written.
@@ -125,21 +207,24 @@ pub enum Code {
 }
 
 impl Code {
-    /// Every code the canvas answers with: all but [`Code::Unknown`].
-    pub const ALL: [Self; 16] = [
+    /// Every code a failure carries, from the canvas or from the command line: all but [`Code::Unknown`].
+    pub const ALL: [Self; 19] = [
         Self::UnknownCommand,
         Self::BadArguments,
         Self::BadRequest,
         Self::ProtocolMismatch,
+        Self::OlderCanvas,
         Self::NotRunning,
         Self::SessionRequired,
         Self::BadId,
         Self::NoSuchBoard,
         Self::NoSuchItem,
         Self::NoSuchRevision,
+        Self::NoSuchContent,
         Self::BadContent,
         Self::BadLayout,
         Self::TooLarge,
+        Self::BadDocument,
         Self::StoreFull,
         Self::Io,
         Self::Internal,
@@ -152,15 +237,18 @@ impl Code {
             Self::BadArguments => "bad_arguments",
             Self::BadRequest => "bad_request",
             Self::ProtocolMismatch => "protocol_mismatch",
+            Self::OlderCanvas => "older_canvas",
             Self::NotRunning => "not_running",
             Self::SessionRequired => "session_required",
             Self::BadId => "bad_id",
             Self::NoSuchBoard => "no_such_board",
             Self::NoSuchItem => "no_such_item",
             Self::NoSuchRevision => "no_such_revision",
+            Self::NoSuchContent => "no_such_content",
             Self::BadContent => "bad_content",
             Self::BadLayout => "bad_layout",
             Self::TooLarge => "too_large",
+            Self::BadDocument => "bad_document",
             Self::StoreFull => "store_full",
             Self::Io => "io",
             Self::Internal => "internal",
@@ -329,15 +417,18 @@ mod tests {
             (Code::BadArguments, "bad_arguments"),
             (Code::BadRequest, "bad_request"),
             (Code::ProtocolMismatch, "protocol_mismatch"),
+            (Code::OlderCanvas, "older_canvas"),
             (Code::NotRunning, "not_running"),
             (Code::SessionRequired, "session_required"),
             (Code::BadId, "bad_id"),
             (Code::NoSuchBoard, "no_such_board"),
             (Code::NoSuchItem, "no_such_item"),
             (Code::NoSuchRevision, "no_such_revision"),
+            (Code::NoSuchContent, "no_such_content"),
             (Code::BadContent, "bad_content"),
             (Code::BadLayout, "bad_layout"),
             (Code::TooLarge, "too_large"),
+            (Code::BadDocument, "bad_document"),
             (Code::StoreFull, "store_full"),
             (Code::Io, "io"),
             (Code::Internal, "internal"),
@@ -370,5 +461,50 @@ mod tests {
             failure.message
         );
         assert!(failure.hint.contains("canvas restart"), "{}", failure.hint);
+    }
+
+    #[test]
+    fn a_document_with_problems_lists_each_with_its_place_and_names_the_first_in_its_message() {
+        let figure: Id = "figure".parse().unwrap();
+        let problems = vec![
+            Problem::new(
+                "items[1]",
+                Some(&figure),
+                Failure::new(
+                    Code::NoSuchContent,
+                    "the store has no `0e7d`",
+                    "put it first",
+                ),
+            ),
+            Problem::new(
+                "layout",
+                None,
+                Failure::new(Code::BadLayout, "the layout names `x`", "leave it out"),
+            ),
+        ];
+
+        let document = Failure::document(problems.clone());
+        let one = Failure::document(problems[..1].to_vec());
+        let line = serde_json::to_string(&Answer::Failed(document.clone())).unwrap();
+
+        assert_eq!(document.code, Code::BadDocument);
+        assert_eq!(
+            document.message,
+            "the document has 2 problems, and nothing was changed; the first: items[1]: the store has no `0e7d`"
+        );
+        assert_eq!(
+            one.message,
+            "the document has a problem, and nothing was changed: items[1]: the store has no `0e7d`"
+        );
+        assert!(line.ends_with(
+            r#""problems":[{"at":"items[1]","item":"figure","code":"no_such_content","message":"the store has no `0e7d`","hint":"put it first"},{"at":"layout","code":"bad_layout","message":"the layout names `x`","hint":"leave it out"}]}}"#
+        ), "{line}");
+        assert_eq!(
+            serde_json::from_str::<Answer>(&line).unwrap(),
+            Answer::Failed(document)
+        );
+        // Any other failure has none, and leaves the field out.
+        let plain = serde_json::to_value(failure()).unwrap();
+        assert_eq!(plain.get("problems"), None);
     }
 }
